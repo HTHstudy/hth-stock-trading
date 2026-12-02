@@ -5,6 +5,7 @@ import { createOrderAttemptTestStore, migrateTestDatabase, testDatabaseUrl } fro
 import { createTossOrderMockSession } from '@hth/broker/testing';
 import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
+import { inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce } from './order-attempt-mock.js';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
@@ -490,4 +491,103 @@ it.skipIf(!enabled)('상태 조회는 회신 없는 주문을 수동 확인으�
   });
   expect((await store.read(f.accountId)).stateHash).toBe(review.snapshot.stateHash);
   expect(f.lookupFetch).not.toHaveBeenCalled();
+});
+
+function preflightInputs(f: Awaited<ReturnType<typeof fixture>>, at: number) {
+  const timestamp = new Date(at).toISOString();
+  return {
+    policy: {
+      accountId: f.accountId,
+      instrument: f.intent.request.instrument,
+      currency: 'KRW',
+      maxOrderAmount: '351000',
+      maxQuoteAgeMs: 5_000,
+    },
+    request: {
+      intentId: f.intent.intentId,
+      quote: {
+        source: 'mock-quote-v1',
+        instrument: f.intent.request.instrument,
+        price: '70000',
+        timestamp,
+        observedAt: timestamp,
+      },
+    },
+  };
+}
+
+it.skipIf(!enabled)('사전 점검은 주문·예약 금액과 시세의 종목 및 시각을 독립적으로 확인한다', async () => {
+  const f = await fixture(true),
+    before = await store.read(f.accountId);
+  const at = Date.parse(before.journal.at(-1)!.at);
+  const { policy, request } = preflightInputs(f, at);
+  expect(await inspectMockOrderPreflight(other, policy, request, () => at)).toEqual({
+    blockers: [],
+    allChecksPassed: true,
+    executionEnabled: false,
+    canResume: false,
+  });
+  expect(
+    await inspectMockOrderPreflight(
+      other,
+      { ...policy, maxOrderAmount: '350999' },
+      {
+        ...request,
+        quote: {
+          ...request.quote,
+          instrument: { market: 'KR', symbol: '000660' },
+          timestamp: new Date(at - 5001).toISOString(),
+        },
+      },
+      () => at,
+    ),
+  ).toMatchObject({
+    allChecksPassed: false,
+    blockers: ['ORDER_LIMIT_EXCEEDED', 'QUOTE_MISMATCH', 'QUOTE_STALE_OR_INVALID'],
+  });
+  expect((await store.read(f.accountId)).stateHash).toBe(before.stateHash);
+  expect(f.fetcher).not.toHaveBeenCalled();
+});
+
+it.skipIf(!enabled)('응답 유실 뒤 다른 DB 연결에서는 신규 주문을 막고 수동 검토까지 예약을 보존한다', async () => {
+  const f = await fixture(true);
+  f.respond.mockRejectedValueOnce(new Error('FIXTURE_RESPONSE_LOST'));
+  const lost = await dispatchOrderAttemptMockOnce(f.options);
+  expect(lost.snapshot.state.attempts[0]?.result?.outcome).toBe('unknown');
+  expect(f.respond).toHaveBeenCalledTimes(1);
+  const reserved = lost.snapshot.state.resources?.reservation;
+  f.fetcher.mockClear();
+  const paused = await other.record(f.accountId, command(await other.read(f.accountId), { kind: 'pause' }));
+  const at = Date.parse(paused.event.at);
+  const { policy, request } = preflightInputs(f, at);
+  expect(await inspectMockOrderPreflight(other, policy, request, () => at)).toMatchObject({
+    allChecksPassed: false,
+    blockers: expect.arrayContaining(['STOPPED', 'UNCONFIRMED_ATTEMPT']),
+  });
+  const replay = await dispatchOrderAttemptMockOnce({ ...f.options, store: other, session: f.makeSession() });
+  expect(replay.mockWriterInvoked).toBe(false);
+  const candidate = {
+    ...f.intent,
+    intentId: randomUUID(),
+    signalId: randomUUID(),
+    request: { ...f.intent.request, clientOrderId: randomUUID() },
+  };
+  const recorded = await other.record(f.accountId, command(paused.snapshot, { kind: 'intent', intent: candidate }));
+  await expect(
+    other.record(
+      f.accountId,
+      command(recorded.snapshot, { kind: 'resource-reserve', intentId: candidate.intentId, cashBudget: '351000' }),
+    ),
+  ).rejects.toThrow('ORDER_ATTEMPT_RESOURCE_UNAVAILABLE');
+  const review = await other.record(
+    f.accountId,
+    command(recorded.snapshot, { kind: 'recovery-review', attemptId: f.attemptId, reason: 'no-correlated-evidence' }),
+  );
+  expect(await readMockOrderRecoveryStatus(other, { accountId: f.accountId, attemptId: f.attemptId })).toMatchObject({
+    basis: 'unknown',
+    reservationHeld: true,
+    nextStep: 'provider-correlation-required',
+  });
+  expect(review.snapshot.state.resources?.reservation).toEqual(reserved);
+  expect(f.fetcher).not.toHaveBeenCalled();
 });
