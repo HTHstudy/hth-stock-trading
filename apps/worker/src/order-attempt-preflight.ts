@@ -1,8 +1,15 @@
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
-import { currencySchema, instantSchema } from '@hth/contracts';
-import { orderAttemptAcknowledgedReference, requireReconciledAttemptResources } from '@hth/trading';
+import { currencySchema, historicalCalendarSchema, instantSchema } from '@hth/contracts';
+import {
+  marketTradingDate,
+  validMarketDay,
+  orderAttemptAcknowledgedReference,
+  requireReconciledAttemptResources,
+} from '@hth/trading';
 import type { createOrderAttemptTestStore } from '@hth/database/testing';
+
+import type { createTossOrderMockSession } from '@hth/broker/testing';
 
 type Store = ReturnType<typeof createOrderAttemptTestStore>;
 const Money = Decimal.clone({ precision: 100 });
@@ -23,17 +30,16 @@ const policySchema = z.strictObject({
   maxOrderAmount: positive,
   maxQuoteAgeMs: z.number().int().min(1).max(30_000),
 });
+const marketRequestSchema = z.strictObject({ intentId: uuid });
+const quoteSchema = z.strictObject({
+  instrument,
+  observedAt: instantSchema,
+  timestamp: instantSchema,
+  price: positive,
+});
 const requestSchema = z.strictObject({
   intentId: uuid,
-  quote: z
-    .strictObject({
-      source: z.literal('mock-quote-v1'),
-      instrument,
-      observedAt: instantSchema,
-      timestamp: instantSchema,
-      price: positive,
-    })
-    .nullable(),
+  quote: quoteSchema.extend({ source: z.literal('mock-quote-v1') }).nullable(),
 });
 
 type Blocker =
@@ -51,7 +57,11 @@ type Blocker =
   | 'ATTEMPT_ALREADY_USED'
   | 'QUOTE_MISSING'
   | 'QUOTE_MISMATCH'
-  | 'QUOTE_STALE_OR_INVALID';
+  | 'QUOTE_STALE_OR_INVALID'
+  | 'MARKET_DATA_UNAVAILABLE'
+  | 'MARKET_SESSION_UNVERIFIED'
+  | 'MARKET_SESSION_CLOSED'
+  | 'QUOTE_OUTSIDE_REGULAR_SESSION';
 
 /** Readiness rehearsal with a pinned test account and fixture quote; no dispatch capability. */
 export async function inspectMockOrderPreflight(
@@ -64,12 +74,22 @@ export async function inspectMockOrderPreflight(
   const request = requestSchema.safeParse(requestInput);
   if (!policy.success || !request.success) throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
 
-  const { accountId, instrument: allowed, currency, maxOrderAmount, maxQuoteAgeMs } = policy.data;
-  const { intentId, quote } = request.data;
+  return evaluatePreflight(store, policy.data, request.data, now);
+}
+
+async function evaluatePreflight(
+  store: Pick<Store, 'read'>,
+  policy: z.infer<typeof policySchema>,
+  request: { intentId: string; quote: z.infer<typeof quoteSchema> | null },
+  now: () => number,
+  marketBlockers?: (time: number) => Blocker[],
+) {
+  const { accountId, instrument: allowed, currency, maxOrderAmount, maxQuoteAgeMs } = policy;
+  const { intentId, quote } = request;
   const { context, state } = await store.read(accountId);
   const time = now();
   const at = new Date(time).toISOString();
-  const blockers: Blocker[] = [];
+  const blockers: Blocker[] = marketBlockers?.(time) ?? [];
   if (context.source !== 'mock-resource-v1') blockers.push('ACCOUNT_PROFILE_UNSUPPORTED');
 
   if (state.paused) blockers.push('STOPPED');
@@ -121,4 +141,77 @@ export async function inspectMockOrderPreflight(
     executionEnabled: false as const,
     canResume: false as const,
   };
+}
+
+/** Fetches a single policy instrument through the existing read-only adapter in a mock session. */
+export async function inspectMockBrokerMarketPreflight(
+  store: Pick<Store, 'read'>,
+  session: Pick<ReturnType<typeof createTossOrderMockSession>, 'mode' | 'executionEnabled' | 'readonly'>,
+  policyInput: unknown,
+  requestInput: unknown,
+  now = Date.now,
+) {
+  const policy = policySchema.safeParse(policyInput);
+  const request = marketRequestSchema.safeParse(requestInput);
+  if (!policy.success || !request.success || session.mode !== 'mock' || session.executionEnabled !== false)
+    throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
+
+  const target = policy.data.instrument;
+  const startedAt = now();
+  const date = marketTradingDate(startedAt, target.market);
+  let day: z.infer<typeof historicalCalendarSchema>['day'] | undefined;
+  let calendarAt = startedAt;
+  let quote: z.infer<typeof quoteSchema> | null = null;
+  let unavailable = false;
+  try {
+    const calendar = await session.readonly.getMarketCalendar(target.market, date);
+    calendarAt = now();
+    const parsed = historicalCalendarSchema.shape.day.safeParse(calendar.today);
+    if (
+      parsed.success &&
+      parsed.data.market === target.market &&
+      parsed.data.tradingDate === date &&
+      validMarketDay(parsed.data)
+    )
+      day = parsed.data;
+    const quotes = await session.readonly.getQuotes([target]);
+    const quoteAt = now();
+    const candidate = quotes[0];
+    const parsedQuote = quoteSchema.safeParse(
+      candidate && {
+        instrument: candidate.instrument,
+        observedAt: new Date(quoteAt).toISOString(),
+        timestamp: candidate.timestamp,
+        price: candidate.price,
+      },
+    );
+    if (
+      quoteAt >= calendarAt &&
+      quotes.length === 1 &&
+      candidate?.instrument.market === target.market &&
+      candidate.instrument.symbol === target.symbol &&
+      candidate.currency === (target.market === 'KR' ? 'KRW' : 'USD') &&
+      parsedQuote.success
+    )
+      quote = parsedQuote.data;
+  } catch {
+    unavailable = true;
+  }
+  return evaluatePreflight(store, policy.data, { ...request.data, quote }, now, (time) => {
+    const blockers: Blocker[] = unavailable ? ['MARKET_DATA_UNAVAILABLE'] : [];
+    if (
+      !day ||
+      calendarAt < startedAt ||
+      time < calendarAt ||
+      time - startedAt > policy.data.maxQuoteAgeMs ||
+      marketTradingDate(time, target.market) !== date
+    )
+      return [...blockers, 'MARKET_SESSION_UNVERIFIED'];
+    const regular = day.sessions.find((entry) => entry.type === 'regular');
+    if (!regular || time < Date.parse(regular.startsAt) || time >= Date.parse(regular.endsAt))
+      return [...blockers, 'MARKET_SESSION_CLOSED'];
+    if (quote && Date.parse(quote.timestamp) < Date.parse(regular.startsAt))
+      blockers.push('QUOTE_OUTSIDE_REGULAR_SESSION');
+    return blockers;
+  });
 }

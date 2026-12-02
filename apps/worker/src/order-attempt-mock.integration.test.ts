@@ -5,7 +5,7 @@ import { createOrderAttemptTestStore, migrateTestDatabase, testDatabaseUrl } fro
 import { createTossOrderMockSession } from '@hth/broker/testing';
 import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
-import { inspectMockOrderPreflight } from './order-attempt-preflight.js';
+import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce } from './order-attempt-mock.js';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
@@ -590,4 +590,55 @@ it.skipIf(!enabled)('응답 유실 뒤 다른 DB 연결에서는 신규 주문�
   });
   expect(review.snapshot.state.resources?.reservation).toEqual(reserved);
   expect(f.fetcher).not.toHaveBeenCalled();
+});
+
+it.skipIf(!enabled)('읽기 전용 어댑터의 시세와 달력으로 정규장 경계, 휴장 및 불명 달력을 구분한다', async () => {
+  const f = await fixture(true);
+  const before = await store.read(f.accountId);
+  let now = Date.parse('2026-12-02T00:00:01Z');
+  let quoteAt = '2026-12-02T00:00:00Z';
+  const regularMarket = { startTime: '2026-12-02T00:00:00Z', endTime: '2026-12-02T06:30:00Z' };
+  const regularDay = { date: '2026-12-02', integrated: { preMarket: null, regularMarket, afterMarket: null } };
+  const calendar = vi.fn<() => unknown>(() => regularDay);
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    const parsed = new URL(url);
+    expect(parsed.origin).toBe('https://toss-writer.invalid');
+    if (parsed.pathname === '/oauth2/token')
+      return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+    expect(init.method).toBe('GET');
+    if (parsed.pathname === '/api/v1/market-calendar/KR') {
+      expect(parsed.searchParams.get('date')).toBe('2026-12-02');
+      return json({
+        result: {
+          today: calendar(),
+          previousBusinessDay: { date: '2026-12-01', integrated: null },
+          nextBusinessDay: { date: '2026-12-03', integrated: null },
+        },
+      });
+    }
+    expect(parsed.pathname).toBe('/api/v1/prices');
+    expect(parsed.searchParams.get('symbols')).toBe('005930');
+    return json({ result: [{ symbol: '005930', lastPrice: '70000', currency: 'KRW', timestamp: quoteAt }] });
+  });
+  const session = createTossOrderMockSession({ clientId: 'fake', clientSecret: 'fake', fetch: fetcher });
+  const { policy } = preflightInputs(f, now);
+  const run = () =>
+    inspectMockBrokerMarketPreflight(store, session, policy, { intentId: f.intent.intentId }, () => now);
+  const open = await run();
+  expect(open.blockers.filter((code) => code.startsWith('MARKET_') || code.startsWith('QUOTE_'))).toEqual([]);
+  expect(open.executionEnabled).toBe(false);
+
+  quoteAt = '2026-12-01T23:59:59Z';
+  expect((await run()).blockers).toContain('QUOTE_OUTSIDE_REGULAR_SESSION');
+  quoteAt = '2026-12-01T23:59:00Z';
+  expect((await run()).blockers).toContain('QUOTE_STALE_OR_INVALID');
+
+  now = Date.parse(regularMarket.endTime);
+  expect((await run()).blockers).toContain('MARKET_SESSION_CLOSED');
+  now = Date.parse('2026-12-02T00:00:01Z');
+  calendar.mockReturnValueOnce({ date: regularDay.date, integrated: null });
+  expect((await run()).blockers).toContain('MARKET_SESSION_CLOSED');
+  calendar.mockReturnValueOnce({ date: regularDay.date });
+  expect((await run()).blockers).toContain('MARKET_SESSION_UNVERIFIED');
+  expect((await store.read(f.accountId)).stateHash).toBe(before.stateHash);
 });
