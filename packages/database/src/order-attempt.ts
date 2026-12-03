@@ -4,6 +4,7 @@ import { orderAttemptContextSchema, orderAttemptCommandSchema, storedOrderAttemp
 import type { StoredOrderAttemptEvent } from '@hth/contracts';
 import { evolveOrderAttempt, initialOrderAttemptState } from '@hth/trading';
 import type { createDatabase } from './index.js';
+import { orderAttemptStopChannel, withOrderAttemptStopWatch } from './order-attempt-stop-watch.js';
 import { checkOrderAttemptProof } from './order-attempt-proof.js';
 import { contentHash } from './content-hash.js';
 import { dedicatedPaperDatabaseUrl } from './local-compose.js';
@@ -157,6 +158,9 @@ export function createOrderAttemptTestStore(database: ReturnType<typeof createDa
     return { context: ctx.data, version: account.version, stateHash: head, state, journal, ...safety };
   }
   return {
+    watchStop<T>(rawAccountId: unknown, operation: Parameters<typeof withOrderAttemptStopWatch<T>>[2]) {
+      return withOrderAttemptStopWatch(connectionString, parse(uuid, rawAccountId), operation);
+    },
     async initialize(input: unknown) {
       const context = parse(orderAttemptContextSchema, input),
         hash = contentHash(context);
@@ -226,6 +230,8 @@ export function createOrderAttemptTestStore(database: ReturnType<typeof createDa
           .update(accounts)
           .set({ version: event.sequence, headHash: event.eventHash })
           .where(eq(accounts.accountId, accountId));
+        if (command.data.kind === 'pause')
+          await tx.execute(sql`SELECT pg_notify(${orderAttemptStopChannel(accountId)}, '')`);
         return {
           snapshot: await load(tx, accountId),
           event,

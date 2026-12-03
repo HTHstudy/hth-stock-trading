@@ -5,17 +5,47 @@ import { orderAttemptCommandSchema } from '@hth/contracts';
 import { requireReconciledAttemptResources } from '@hth/trading';
 import type { DurableOrderResult } from '@hth/contracts';
 import type { createOrderAttemptTestStore } from '@hth/database/testing';
-import type { createTossOrderMockSession } from '@hth/broker/testing';
+import { createTossOrderMockSession } from '@hth/broker/testing';
 type Store = ReturnType<typeof createOrderAttemptTestStore>;
 /** Test composition only. No CLI/default worker wiring; the broker target stays .invalid. */
-export async function dispatchOrderAttemptMockOnce(options: {
+type MockDispatchOptions = {
   store: Store;
   session: ReturnType<typeof createTossOrderMockSession>;
   accountId: string;
   claim: unknown;
   resultOperationId: string;
   marketPreflight?: { policy: unknown; now?: () => number };
-}) {
+};
+
+export async function dispatchOrderAttemptMockOnce(options: MockDispatchOptions) {
+  return dispatchMockOnce(options);
+}
+
+/** Stop notifications and connection probes are scoped to one fake dispatch. */
+export async function dispatchStopWatchedMockOrderOnce(
+  options: Omit<MockDispatchOptions, 'session' | 'marketPreflight'> & {
+    broker: Parameters<typeof createTossOrderMockSession>[0];
+    marketPreflight: NonNullable<MockDispatchOptions['marketPreflight']>;
+  },
+) {
+  return options.store.watchStop(options.accountId, ({ signal, checkConnection }) =>
+    dispatchMockOnce(
+      {
+        ...options,
+        session: createTossOrderMockSession({
+          ...options.broker,
+          signal: options.broker.signal ? AbortSignal.any([options.broker.signal, signal]) : signal,
+        }),
+      },
+      checkConnection,
+    ),
+  );
+}
+
+async function dispatchMockOnce(
+  options: MockDispatchOptions,
+  checkStopConnection?: (expected: { version: number; stateHash: string }) => Promise<void>,
+) {
   const parsed = orderAttemptCommandSchema.safeParse(options.claim);
   if (
     !parsed.success ||
@@ -86,6 +116,13 @@ export async function dispatchOrderAttemptMockOnce(options: {
         if (!final.allChecksPassed) {
           preflightBlockers = final.blockers;
           throw new BrokerError('CANCELLED');
+        }
+        if (checkStopConnection) {
+          try {
+            await checkStopConnection(recorded.snapshot);
+          } catch {
+            throw new BrokerError('CANCELLED');
+          }
         }
       }
     : undefined;

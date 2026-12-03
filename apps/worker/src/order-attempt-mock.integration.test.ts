@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { beforeAll, afterAll, expect, it, vi } from 'vitest';
 import { canonicalJson, createDatabase, contentHash } from '@hth/database';
@@ -6,7 +7,7 @@ import { createTossOrderMockSession } from '@hth/broker/testing';
 import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
 import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
-import { dispatchOrderAttemptMockOnce } from './order-attempt-mock.js';
+import { dispatchOrderAttemptMockOnce, dispatchStopWatchedMockOrderOnce } from './order-attempt-mock.js';
 import { marketTradingDate } from '@hth/trading';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
@@ -669,6 +670,10 @@ it
     'local-stop',
     'db-gap',
     'in-flight',
+    'watched-ready',
+    'watched-stop',
+    'watch-disconnect',
+    'watch-probe-fault',
   ] as const)('가짜 POST 직전 재검증 %s는 최신 시세·세션·계좌 상태만 사용한다', async (scenario) => {
   const f = await fixture(true);
   const before = await store.read(f.accountId);
@@ -761,27 +766,69 @@ it
     ...store,
     async read(accountId: unknown) {
       const snapshot = await store.read(accountId);
-      if (!boundaryTriggered && instrumentReads === 2 && (scenario === 'local-stop' || scenario === 'db-gap')) {
+      if (
+        !boundaryTriggered &&
+        instrumentReads === 2 &&
+        (scenario === 'local-stop' ||
+          scenario === 'db-gap' ||
+          scenario === 'watched-stop' ||
+          scenario === 'watch-disconnect')
+      ) {
         boundaryTriggered = true;
-        await other.record(f.accountId, command(snapshot, { kind: 'pause' }));
-        if (scenario === 'local-stop') controller.abort();
+        if (scenario === 'watch-disconnect') {
+          const stopped = await otherDb.db.$client.query<{ terminated: boolean }>(
+            "SELECT pg_terminate_backend(pid, 1000) AS terminated FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'hth-order-stop-watch'",
+          );
+          expect(stopped.rows).toEqual([{ terminated: true }]);
+        } else {
+          await other.record(f.accountId, command(snapshot, { kind: 'pause' }));
+          if (scenario === 'local-stop') controller.abort();
+        }
       }
       return snapshot;
     },
   };
   const { policy } = preflightInputs(f, start);
   const options = { ...f.options, store: boundaryStore, session, marketPreflight: { policy, now: () => now } };
-  const result = await dispatchOrderAttemptMockOnce(options);
+  const watched =
+    scenario === 'watched-ready' ||
+    scenario === 'watched-stop' ||
+    scenario === 'watch-disconnect' ||
+    scenario === 'watch-probe-fault';
+  const watchedStore: typeof store =
+    scenario === 'watch-probe-fault'
+      ? {
+          ...boundaryStore,
+          watchStop: (id, operation) =>
+            store.watchStop(id, (watch) =>
+              operation({
+                ...watch,
+                checkConnection: async () => {
+                  throw new Error('FIXTURE_WATCH_PROBE_TIMED_OUT');
+                },
+              }),
+            ),
+        }
+      : boundaryStore;
+  const run = () =>
+    watched
+      ? dispatchStopWatchedMockOrderOnce({
+          ...options,
+          store: watchedStore,
+          broker: { clientId: 'fake-client', clientSecret: 'fake-secret', fetch: fetcher, signal: controller.signal },
+        })
+      : dispatchOrderAttemptMockOnce(options);
+  const result = await run();
   expect(calendarReads).toBe(2);
   expect(quoteReads).toBe(2);
   expect(instrumentReads).toBe(2);
   expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
-  if (scenario === 'ready' || scenario === 'db-gap' || scenario === 'in-flight') {
+  if (scenario === 'ready' || scenario === 'watched-ready' || scenario === 'db-gap' || scenario === 'in-flight') {
     expect(post).toHaveBeenCalledTimes(1);
     expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe(
       scenario === 'in-flight' ? 'unknown' : 'acknowledged',
     );
-    expect(result.snapshot.state.paused).toBe(scenario !== 'ready');
+    expect(result.snapshot.state.paused).toBe(scenario === 'db-gap' || scenario === 'in-flight');
   } else {
     expect(post).not.toHaveBeenCalled();
     const expectedBlocker = {
@@ -792,11 +839,32 @@ it
       'nxt-halted': 'INSTRUMENT_RESTRICTED',
       'symbol-unverified': 'INSTRUMENT_UNVERIFIED',
       'local-stop': undefined,
+      'watched-stop': undefined,
+      'watch-disconnect': undefined,
+      'watch-probe-fault': undefined,
     }[scenario];
     if (expectedBlocker) expect(result).toMatchObject({ preflightBlockers: expect.arrayContaining([expectedBlocker]) });
     expect(result.snapshot.state.attempts[0]?.result).toMatchObject({ outcome: 'not-sent', code: 'CANCELLED' });
   }
   const calls = fetcher.mock.calls.length;
-  expect((await dispatchOrderAttemptMockOnce(options)).mockWriterInvoked).toBe(false);
+  expect((await run()).mockWriterInvoked).toBe(false);
   expect(fetcher).toHaveBeenCalledTimes(calls);
+  const clients = await otherDb.db.$client.query(
+    "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'hth-order-stop-watch'",
+  );
+  expect(clients.rows).toEqual([]);
+});
+
+it.skipIf(!enabled)('계좌별 DB 정지 알림은 구독 중인 해당 전송에만 전달된다', async () => {
+  const f = await fixture(true),
+    unrelated = await fixture(true);
+  await store.watchStop(f.accountId, async ({ signal }) => {
+    await other.record(unrelated.accountId, command(await other.read(unrelated.accountId), { kind: 'pause' }));
+    expect(signal.aborted).toBe(false);
+    await Promise.all([
+      once(signal, 'abort', { signal: AbortSignal.timeout(2000) }),
+      other.record(f.accountId, command(await other.read(f.accountId), { kind: 'pause' })),
+    ]);
+    expect(signal.aborted).toBe(true);
+  });
 });
