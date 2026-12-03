@@ -7,6 +7,7 @@ import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
 import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce } from './order-attempt-mock.js';
+import { marketTradingDate } from '@hth/trading';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
 let db: ReturnType<typeof createDatabase>, otherDb: ReturnType<typeof createDatabase>;
@@ -191,7 +192,10 @@ it.skipIf(!enabled)('닫힌 운영 writer를 테스트 실행기로 바꿔 전�
   const f = await fixture(),
     before = await store.read(f.accountId);
   await expect(
-    dispatchOrderAttemptMockOnce({ ...f.options, session: { ...f.options.session, writer: createTossOrderWriter() } }),
+    dispatchOrderAttemptMockOnce({
+      ...f.options,
+      session: { ...f.options.session, writer: createTossOrderWriter() } as unknown as typeof f.options.session,
+    }),
   ).rejects.toThrow('ORDER_ATTEMPT_MOCK_REQUIRED');
   expect((await store.read(f.accountId)).stateHash).toBe(before.stateHash);
   expect(f.fetcher).not.toHaveBeenCalled();
@@ -642,3 +646,93 @@ it.skipIf(!enabled)('읽기 전용 어댑터의 시세와 달력으로 정규장
   expect((await run()).blockers).toContain('MARKET_SESSION_UNVERIFIED');
   expect((await store.read(f.accountId)).stateHash).toBe(before.stateHash);
 });
+
+it.skipIf(!enabled).each(['ready', 'close', 'stale', 'pause'] as const)(
+  '가짜 POST 직전 재검증 %s는 최신 시세·세션·계좌 상태만 사용한다',
+  async (scenario) => {
+    const f = await fixture(true);
+    const before = await store.read(f.accountId);
+    const start = Date.parse(before.journal.at(-1)!.at);
+    const date = marketTradingDate(start, 'KR');
+    const midnight = Date.parse(`${date}T00:00:00+09:00`);
+    const iso = (value: number) => new Date(value).toISOString();
+    let now = start;
+    const end = Math.min(start + 2000, midnight + 86_400_000);
+    const regular = { startTime: iso(Math.max(start - 10_000, midnight)), endTime: iso(end) };
+    let calendarReads = 0;
+    let quoteReads = 0;
+    const post = vi.fn(async () => {
+      expect((await other.read(f.accountId)).state.attempts[0]).toMatchObject({ attemptId: f.attemptId, result: null });
+      return json({ result: { orderId: 'mock-guard-order', clientOrderId: f.intent.request.clientOrderId } });
+    });
+    const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+      const target = new URL(url);
+      expect(target.origin).toBe('https://toss-writer.invalid');
+      switch (target.pathname) {
+        case '/oauth2/token':
+          return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+        case '/api/v1/market-calendar/KR':
+          expect(init.method).toBe('GET');
+          calendarReads++;
+          return json({
+            result: {
+              today: { date, integrated: { preMarket: null, regularMarket: regular, afterMarket: null } },
+              previousBusinessDay: { date: iso(midnight + 9 * 3600000 - 86400000).slice(0, 10), integrated: null },
+              nextBusinessDay: { date: iso(midnight + 9 * 3600000 + 86400000).slice(0, 10), integrated: null },
+            },
+          });
+        case '/api/v1/prices':
+          expect(init.method).toBe('GET');
+          quoteReads++;
+          if (quoteReads === 2) {
+            if (scenario === 'close') now = end;
+            if (scenario === 'pause') {
+              const current = await other.read(f.accountId);
+              await other.record(f.accountId, command(current, { kind: 'pause' }));
+            }
+          }
+          return json({
+            result: [
+              {
+                symbol: '005930',
+                lastPrice: '70000',
+                currency: 'KRW',
+                timestamp: iso(now - (quoteReads === 2 && scenario === 'stale' ? 6000 : 0)),
+              },
+            ],
+          });
+        case '/api/v1/orders':
+          expect(init.method).toBe('POST');
+          return post();
+        default:
+          throw new Error('FIXTURE_ROUTE');
+      }
+    });
+    const session = createTossOrderMockSession({
+      clientId: 'fake-client',
+      clientSecret: 'fake-secret',
+      fetch: fetcher,
+    });
+    const { policy } = preflightInputs(f, start);
+    const options = { ...f.options, session, marketPreflight: { policy, now: () => now } };
+    const result = await dispatchOrderAttemptMockOnce(options);
+    expect(calendarReads).toBe(2);
+    expect(quoteReads).toBe(2);
+    if (scenario === 'ready') {
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe('acknowledged');
+    } else {
+      expect(post).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        preflightBlockers: expect.arrayContaining([
+          scenario === 'close' ? 'MARKET_SESSION_CLOSED' : scenario === 'stale' ? 'QUOTE_STALE_OR_INVALID' : 'STOPPED',
+        ]),
+      });
+      expect(result.snapshot.state.attempts[0]?.result).toMatchObject({ outcome: 'not-sent', code: 'CANCELLED' });
+      expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
+    }
+    const calls = fetcher.mock.calls.length;
+    expect((await dispatchOrderAttemptMockOnce(options)).mockWriterInvoked).toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(calls);
+  },
+);

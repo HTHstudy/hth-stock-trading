@@ -134,8 +134,16 @@ export function createTransport(options: TossOptions, mode: 'readonly' | 'mock-w
     }
   }
 
-  async function send(path: string, init: RequestInit, group: RateGroup, started?: () => void) {
+  async function send(
+    path: string,
+    init: RequestInit,
+    group: RateGroup,
+    started?: () => void,
+    beforeDispatch?: () => Promise<void>,
+  ) {
     await acquire(group);
+    checkCancelled();
+    if (beforeDispatch) await beforeDispatch();
     checkCancelled();
     const timeout = AbortSignal.timeout(options.timeoutMs ?? 5000);
     const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -324,7 +332,7 @@ export function createTransport(options: TossOptions, mode: 'readonly' | 'mock-w
     throw new BrokerError('UPSTREAM_UNAVAILABLE');
   }
 
-  async function postOrderOnce(body: string, account: string) {
+  async function postOrderOnce(body: string, account: string, beforeDispatch?: () => Promise<void>) {
     if (mode !== 'mock-writer') throw new BrokerError('ORDER_EXECUTION_DISABLED');
     let dispatched = false;
     try {
@@ -344,6 +352,7 @@ export function createTransport(options: TossOptions, mode: 'readonly' | 'mock-w
         () => {
           dispatched = true;
         },
+        beforeDispatch,
       );
       return { kind: 'response' as const, ...result };
     } catch (error) {

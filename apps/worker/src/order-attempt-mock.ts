@@ -1,3 +1,5 @@
+import { BrokerError } from '@hth/broker';
+import { inspectMockBrokerMarketPreflight, mockOrderPreflightPolicySchema } from './order-attempt-preflight.js';
 import { z } from 'zod';
 import { orderAttemptCommandSchema } from '@hth/contracts';
 import { requireReconciledAttemptResources } from '@hth/trading';
@@ -12,6 +14,7 @@ export async function dispatchOrderAttemptMockOnce(options: {
   accountId: string;
   claim: unknown;
   resultOperationId: string;
+  marketPreflight?: { policy: unknown; now?: () => number };
 }) {
   const parsed = orderAttemptCommandSchema.safeParse(options.claim);
   if (
@@ -30,6 +33,32 @@ export async function dispatchOrderAttemptMockOnce(options: {
     throw new Error('ORDER_ATTEMPT_MOCK_REQUIRED');
   const claim = parsed.data,
     attempt = parsed.data.data;
+  const now = options.marketPreflight?.now ?? Date.now;
+  const policy = options.marketPreflight && mockOrderPreflightPolicySchema.safeParse(options.marketPreflight.policy);
+  if (policy && (!policy.success || policy.data.accountId !== options.accountId.toLowerCase()))
+    throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
+  const readMarket = async (expected: { version: number; stateHash: string; claimedAttemptId?: string }) =>
+    inspectMockBrokerMarketPreflight(
+      options.store,
+      options.session,
+      policy?.data,
+      { intentId: attempt.intentId },
+      now,
+      expected,
+    );
+  if (options.marketPreflight) {
+    const before = await options.store.read(options.accountId);
+    // The store validates replay identity. A replay needs neither market reads nor an order submission.
+    if (!before.journal.some((event) => event.operationId === claim.operationId)) {
+      const preflight = await readMarket({ version: claim.expectedVersion, stateHash: claim.expectedStateHash });
+      if (!preflight.allChecksPassed)
+        return {
+          mockWriterInvoked: false,
+          snapshot: await options.store.read(options.accountId),
+          preflightBlockers: preflight.blockers,
+        };
+    }
+  }
   // Commit the immutable attempt before invoking the injected transport, outside the transaction.
   const recorded = await options.store.record(options.accountId, claim);
   if (!recorded.mockDispatchClaimed) return { mockWriterInvoked: false, snapshot: recorded.snapshot };
@@ -38,17 +67,35 @@ export async function dispatchOrderAttemptMockOnce(options: {
     current.state.paused ||
     current.state.ownerId !== attempt.ownerId ||
     current.state.epoch !== attempt.epoch ||
-    Date.parse(current.state.leaseUntil ?? '') <= Date.now()
+    Date.parse(current.state.leaseUntil ?? '') <= now()
   )
     throw new Error('ORDER_ATTEMPT_FENCED');
   const original = current.state.intents.find(({ intent }) => intent.intentId === attempt.intentId);
-  if (!original || original.intentHash !== attempt.intentHash || Date.parse(original.intent.expiresAt) <= Date.now())
+  if (!original || original.intentHash !== attempt.intentHash || Date.parse(original.intent.expiresAt) <= now())
     throw new Error('ORDER_ATTEMPT_INTENT_EXPIRED');
   if (current.context.source === 'mock-resource-v1')
-    requireReconciledAttemptResources(current.state.resources, new Date().toISOString());
+    requireReconciledAttemptResources(current.state.resources, new Date(now()).toISOString());
+  let preflightBlockers: Awaited<ReturnType<typeof readMarket>>['blockers'] | undefined;
+  const beforeDispatch = options.marketPreflight
+    ? async () => {
+        const final = await readMarket({
+          version: recorded.snapshot.version,
+          stateHash: recorded.snapshot.stateHash,
+          claimedAttemptId: attempt.attemptId,
+        });
+        if (!final.allChecksPassed) {
+          preflightBlockers = final.blockers;
+          throw new BrokerError('CANCELLED');
+        }
+      }
+    : undefined;
   let result: DurableOrderResult;
   try {
-    result = await options.session.writer.submitOrder({ reference: '42', type: 'BROKERAGE' }, original.intent.request);
+    result = await options.session.writer.submitOrder(
+      { reference: '42', type: 'BROKERAGE' },
+      original.intent.request,
+      beforeDispatch,
+    );
   } catch {
     // A thrown callback does not prove absence of a remote effect. Never generate another attempt.
     result = {
@@ -71,5 +118,5 @@ export async function dispatchOrderAttemptMockOnce(options: {
     expectedStateHash: after.stateHash,
     data: { kind: 'result', attemptId: attempt.attemptId, result },
   });
-  return { mockWriterInvoked: true, snapshot: saved.snapshot };
+  return { mockWriterInvoked: true, snapshot: saved.snapshot, ...(preflightBlockers ? { preflightBlockers } : {}) };
 }

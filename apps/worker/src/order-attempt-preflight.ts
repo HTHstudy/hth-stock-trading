@@ -23,7 +23,7 @@ const positive = z
   .regex(/^\d+(?:\.\d+)?$/)
   .max(30)
   .refine((value) => /[1-9]/.test(value));
-const policySchema = z.strictObject({
+export const mockOrderPreflightPolicySchema = z.strictObject({
   accountId: uuid,
   instrument,
   currency: currencySchema,
@@ -43,6 +43,7 @@ const requestSchema = z.strictObject({
 });
 
 type Blocker =
+  | 'SNAPSHOT_CHANGED'
   | 'ACCOUNT_PROFILE_UNSUPPORTED'
   | 'INTENT_MISSING'
   | 'INTENT_EXPIRED'
@@ -63,6 +64,8 @@ type Blocker =
   | 'MARKET_SESSION_CLOSED'
   | 'QUOTE_OUTSIDE_REGULAR_SESSION';
 
+type ExpectedSnapshot = { version: number; stateHash: string; claimedAttemptId?: string };
+
 /** Readiness rehearsal with a pinned test account and fixture quote; no dispatch capability. */
 export async function inspectMockOrderPreflight(
   store: Pick<Store, 'read'>,
@@ -70,7 +73,7 @@ export async function inspectMockOrderPreflight(
   requestInput: unknown,
   now = Date.now,
 ) {
-  const policy = policySchema.safeParse(policyInput);
+  const policy = mockOrderPreflightPolicySchema.safeParse(policyInput);
   const request = requestSchema.safeParse(requestInput);
   if (!policy.success || !request.success) throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
 
@@ -79,28 +82,35 @@ export async function inspectMockOrderPreflight(
 
 async function evaluatePreflight(
   store: Pick<Store, 'read'>,
-  policy: z.infer<typeof policySchema>,
+  policy: z.infer<typeof mockOrderPreflightPolicySchema>,
   request: { intentId: string; quote: z.infer<typeof quoteSchema> | null },
   now: () => number,
   marketBlockers?: (time: number) => Blocker[],
+  expected?: ExpectedSnapshot,
 ) {
   const { accountId, instrument: allowed, currency, maxOrderAmount, maxQuoteAgeMs } = policy;
   const { intentId, quote } = request;
-  const { context, state } = await store.read(accountId);
+  const { context, state, version, stateHash } = await store.read(accountId);
   const time = now();
   const at = new Date(time).toISOString();
   const blockers: Blocker[] = marketBlockers?.(time) ?? [];
+  if (expected && (version !== expected.version || stateHash !== expected.stateHash)) blockers.push('SNAPSHOT_CHANGED');
   if (context.source !== 'mock-resource-v1') blockers.push('ACCOUNT_PROFILE_UNSUPPORTED');
 
   if (state.paused) blockers.push('STOPPED');
   if (!state.ownerId || !state.leaseUntil || Date.parse(state.leaseUntil) <= time) blockers.push('LEASE_INACTIVE');
-  if (
-    state.attempts.some(
-      (attempt) => !orderAttemptAcknowledgedReference(attempt) && attempt.result?.outcome !== 'not-sent',
-    )
-  )
+  const attempts = state.attempts.filter(
+    (attempt) =>
+      !expected ||
+      version !== expected.version ||
+      stateHash !== expected.stateHash ||
+      attempt.attemptId !== expected.claimedAttemptId ||
+      attempt.intentId !== intentId ||
+      attempt.result !== null,
+  );
+  if (attempts.some((attempt) => !orderAttemptAcknowledgedReference(attempt) && attempt.result?.outcome !== 'not-sent'))
     blockers.push('UNCONFIRMED_ATTEMPT');
-  else if (state.attempts.length) blockers.push('ATTEMPT_ALREADY_USED');
+  else if (attempts.length) blockers.push('ATTEMPT_ALREADY_USED');
 
   try {
     requireReconciledAttemptResources(state.resources, at);
@@ -150,8 +160,9 @@ export async function inspectMockBrokerMarketPreflight(
   policyInput: unknown,
   requestInput: unknown,
   now = Date.now,
+  expected?: ExpectedSnapshot,
 ) {
-  const policy = policySchema.safeParse(policyInput);
+  const policy = mockOrderPreflightPolicySchema.safeParse(policyInput);
   const request = marketRequestSchema.safeParse(requestInput);
   if (!policy.success || !request.success || session.mode !== 'mock' || session.executionEnabled !== false)
     throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
@@ -197,21 +208,28 @@ export async function inspectMockBrokerMarketPreflight(
   } catch {
     unavailable = true;
   }
-  return evaluatePreflight(store, policy.data, { ...request.data, quote }, now, (time) => {
-    const blockers: Blocker[] = unavailable ? ['MARKET_DATA_UNAVAILABLE'] : [];
-    if (
-      !day ||
-      calendarAt < startedAt ||
-      time < calendarAt ||
-      time - startedAt > policy.data.maxQuoteAgeMs ||
-      marketTradingDate(time, target.market) !== date
-    )
-      return [...blockers, 'MARKET_SESSION_UNVERIFIED'];
-    const regular = day.sessions.find((entry) => entry.type === 'regular');
-    if (!regular || time < Date.parse(regular.startsAt) || time >= Date.parse(regular.endsAt))
-      return [...blockers, 'MARKET_SESSION_CLOSED'];
-    if (quote && Date.parse(quote.timestamp) < Date.parse(regular.startsAt))
-      blockers.push('QUOTE_OUTSIDE_REGULAR_SESSION');
-    return blockers;
-  });
+  return evaluatePreflight(
+    store,
+    policy.data,
+    { ...request.data, quote },
+    now,
+    (time) => {
+      const blockers: Blocker[] = unavailable ? ['MARKET_DATA_UNAVAILABLE'] : [];
+      if (
+        !day ||
+        calendarAt < startedAt ||
+        time < calendarAt ||
+        time - startedAt > policy.data.maxQuoteAgeMs ||
+        marketTradingDate(time, target.market) !== date
+      )
+        return [...blockers, 'MARKET_SESSION_UNVERIFIED'];
+      const regular = day.sessions.find((entry) => entry.type === 'regular');
+      if (!regular || time < Date.parse(regular.startsAt) || time >= Date.parse(regular.endsAt))
+        return [...blockers, 'MARKET_SESSION_CLOSED'];
+      if (quote && Date.parse(quote.timestamp) < Date.parse(regular.startsAt))
+        blockers.push('QUOTE_OUTSIDE_REGULAR_SESSION');
+      return blockers;
+    },
+    expected,
+  );
 }

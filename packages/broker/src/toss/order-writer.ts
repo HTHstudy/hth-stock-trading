@@ -85,9 +85,13 @@ export function createTossOrderWriter(): BrokerOrderWriter {
   });
 }
 /** Internal mock-only wire adapter. The transport rejects POST in every production session. */
-export function createMockOrderWriter(transport: ReturnType<typeof createTransport>): BrokerOrderWriter {
+export function createMockOrderWriter(transport: ReturnType<typeof createTransport>) {
   const attempts = new Map<string, { fingerprint: string; pending: Promise<BrokerOrderSubmissionResult> }>();
-  async function perform(reference: string, request: BrokerLimitOrderRequest): Promise<BrokerOrderSubmissionResult> {
+  async function perform(
+    reference: string,
+    request: BrokerLimitOrderRequest,
+    beforeDispatch?: () => Promise<void>,
+  ): Promise<BrokerOrderSubmissionResult> {
     const safety = {
       mode: 'mock' as const,
       executionEnabled: false as const,
@@ -107,7 +111,7 @@ export function createMockOrderWriter(transport: ReturnType<typeof createTranspo
       price: request.limitPrice,
       confirmHighValueOrder: false,
     });
-    const wire = await transport.postOrderOnce(body, reference);
+    const wire = await transport.postOrderOnce(body, reference, beforeDispatch);
     if (wire.kind !== 'response')
       return Object.freeze({ ...safety, outcome: wire.kind, code: wire.code, status: wire.status });
     if (wire.response.status !== 200) {
@@ -138,7 +142,7 @@ export function createMockOrderWriter(transport: ReturnType<typeof createTranspo
   return Object.freeze({
     mode: 'mock' as const,
     executionEnabled: false as const,
-    async submitOrder(account: BrokerAccount, raw: BrokerLimitOrderRequest) {
+    async submitOrder(account: BrokerAccount, raw: BrokerLimitOrderRequest, beforeDispatch?: () => Promise<void>) {
       const parsed = accountSchema.safeParse(account);
       if (!parsed.success) throw new BrokerError('INVALID_INPUT');
       const request = normalizeTossLimitOrderRequest(raw),
@@ -149,7 +153,7 @@ export function createMockOrderWriter(transport: ReturnType<typeof createTranspo
         return Object.freeze({ ...(await old.pending), replayed: true });
       }
       if (attempts.size >= 256) throw new BrokerError('ORDER_ATTEMPT_LIMIT');
-      const pending = perform(parsed.data.reference, request);
+      const pending = perform(parsed.data.reference, request, beforeDispatch);
       attempts.set(request.clientOrderId, { fingerprint, pending });
       return Object.freeze({ ...(await pending), replayed: false });
     },
