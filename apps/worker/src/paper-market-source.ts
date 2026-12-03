@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { paperEvidenceSchema, paperOrderCandidateSchema } from '@hth/contracts';
 import type { PaperEvidence } from '@hth/contracts';
 import type { ReadonlyBroker } from '@hth/broker';
+import { brokerInstrumentRestriction } from './broker-instrument-restriction.js';
 import { collectCandles } from './collect-candles.js';
 import type { PaperSource } from './paper-worker.js';
 
@@ -78,12 +79,7 @@ export function createPaperMarketSource(broker: MarketBroker, maxPages = 1, now:
             },
             marketData: {
               nxtSupported: instrument.nxtSupported,
-              restricted:
-                instrument.status !== 'ACTIVE' ||
-                (request.market === 'KR' &&
-                  (instrument.krxTradingSuspended !== false ||
-                    instrument.nxtSupported === null ||
-                    (instrument.nxtSupported && instrument.nxtTradingSuspended !== false))),
+              restricted: brokerInstrumentRestriction(instrument) !== null,
               candles,
               candlesObservedAt,
               calendar: calendar.calendar,

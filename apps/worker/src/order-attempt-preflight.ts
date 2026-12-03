@@ -9,6 +9,7 @@ import {
 } from '@hth/trading';
 import type { createOrderAttemptTestStore } from '@hth/database/testing';
 
+import { brokerInstrumentRestriction } from './broker-instrument-restriction.js';
 import type { createTossOrderMockSession } from '@hth/broker/testing';
 
 type Store = ReturnType<typeof createOrderAttemptTestStore>;
@@ -59,6 +60,8 @@ type Blocker =
   | 'QUOTE_MISSING'
   | 'QUOTE_MISMATCH'
   | 'QUOTE_STALE_OR_INVALID'
+  | 'INSTRUMENT_RESTRICTED'
+  | 'INSTRUMENT_UNVERIFIED'
   | 'MARKET_DATA_UNAVAILABLE'
   | 'MARKET_SESSION_UNVERIFIED'
   | 'MARKET_SESSION_CLOSED'
@@ -174,6 +177,7 @@ export async function inspectMockBrokerMarketPreflight(
   let calendarAt = startedAt;
   let quote: z.infer<typeof quoteSchema> | null = null;
   let unavailable = false;
+  let restriction: ReturnType<typeof brokerInstrumentRestriction> = 'INSTRUMENT_UNVERIFIED';
   try {
     const calendar = await session.readonly.getMarketCalendar(target.market, date);
     calendarAt = now();
@@ -205,6 +209,15 @@ export async function inspectMockBrokerMarketPreflight(
       parsedQuote.success
     )
       quote = parsedQuote.data;
+    const instruments = await session.readonly.getInstruments([target]);
+    const metadata = instruments[0];
+    if (
+      instruments.length === 1 &&
+      metadata?.id.market === target.market &&
+      metadata.id.symbol === target.symbol &&
+      metadata.currency === (target.market === 'KR' ? 'KRW' : 'USD')
+    )
+      restriction = brokerInstrumentRestriction(metadata);
   } catch {
     unavailable = true;
   }
@@ -215,6 +228,7 @@ export async function inspectMockBrokerMarketPreflight(
     now,
     (time) => {
       const blockers: Blocker[] = unavailable ? ['MARKET_DATA_UNAVAILABLE'] : [];
+      if (restriction) blockers.push(restriction);
       if (
         !day ||
         calendarAt < startedAt ||

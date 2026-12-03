@@ -596,6 +596,14 @@ it.skipIf(!enabled)('응답 유실 뒤 다른 DB 연결에서는 신규 주문�
   expect(f.fetcher).not.toHaveBeenCalled();
 });
 
+const stockFixture = {
+  symbol: '005930',
+  name: 'fixture',
+  market: 'KOSPI',
+  status: 'ACTIVE',
+  currency: 'KRW',
+  koreanMarketDetail: { krxTradingSuspended: false, nxtSupported: true, nxtTradingSuspended: false },
+};
 it.skipIf(!enabled)('읽기 전용 어댑터의 시세와 달력으로 정규장 경계, 휴장 및 불명 달력을 구분한다', async () => {
   const f = await fixture(true);
   const before = await store.read(f.accountId);
@@ -620,6 +628,7 @@ it.skipIf(!enabled)('읽기 전용 어댑터의 시세와 달력으로 정규장
         },
       });
     }
+    if (parsed.pathname === '/api/v1/stocks') return json({ result: [stockFixture] });
     expect(parsed.pathname).toBe('/api/v1/prices');
     expect(parsed.searchParams.get('symbols')).toBe('005930');
     return json({ result: [{ symbol: '005930', lastPrice: '70000', currency: 'KRW', timestamp: quoteAt }] });
@@ -647,92 +656,147 @@ it.skipIf(!enabled)('읽기 전용 어댑터의 시세와 달력으로 정규장
   expect((await store.read(f.accountId)).stateHash).toBe(before.stateHash);
 });
 
-it.skipIf(!enabled).each(['ready', 'close', 'stale', 'pause'] as const)(
-  '가짜 POST 직전 재검증 %s는 최신 시세·세션·계좌 상태만 사용한다',
-  async (scenario) => {
-    const f = await fixture(true);
-    const before = await store.read(f.accountId);
-    const start = Date.parse(before.journal.at(-1)!.at);
-    const date = marketTradingDate(start, 'KR');
-    const midnight = Date.parse(`${date}T00:00:00+09:00`);
-    const iso = (value: number) => new Date(value).toISOString();
-    let now = start;
-    const end = Math.min(start + 2000, midnight + 86_400_000);
-    const regular = { startTime: iso(Math.max(start - 10_000, midnight)), endTime: iso(end) };
-    let calendarReads = 0;
-    let quoteReads = 0;
-    const post = vi.fn(async () => {
-      expect((await other.read(f.accountId)).state.attempts[0]).toMatchObject({ attemptId: f.attemptId, result: null });
-      return json({ result: { orderId: 'mock-guard-order', clientOrderId: f.intent.request.clientOrderId } });
-    });
-    const fetcher = vi.fn(async (url: string, init: RequestInit) => {
-      const target = new URL(url);
-      expect(target.origin).toBe('https://toss-writer.invalid');
-      switch (target.pathname) {
-        case '/oauth2/token':
-          return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
-        case '/api/v1/market-calendar/KR':
-          expect(init.method).toBe('GET');
-          calendarReads++;
-          return json({
-            result: {
-              today: { date, integrated: { preMarket: null, regularMarket: regular, afterMarket: null } },
-              previousBusinessDay: { date: iso(midnight + 9 * 3600000 - 86400000).slice(0, 10), integrated: null },
-              nextBusinessDay: { date: iso(midnight + 9 * 3600000 + 86400000).slice(0, 10), integrated: null },
-            },
-          });
-        case '/api/v1/prices':
-          expect(init.method).toBe('GET');
-          quoteReads++;
-          if (quoteReads === 2) {
-            if (scenario === 'close') now = end;
-            if (scenario === 'pause') {
-              const current = await other.read(f.accountId);
-              await other.record(f.accountId, command(current, { kind: 'pause' }));
-            }
-          }
-          return json({
-            result: [
-              {
-                symbol: '005930',
-                lastPrice: '70000',
-                currency: 'KRW',
-                timestamp: iso(now - (quoteReads === 2 && scenario === 'stale' ? 6000 : 0)),
-              },
-            ],
-          });
-        case '/api/v1/orders':
-          expect(init.method).toBe('POST');
-          return post();
-        default:
-          throw new Error('FIXTURE_ROUTE');
-      }
-    });
-    const session = createTossOrderMockSession({
-      clientId: 'fake-client',
-      clientSecret: 'fake-secret',
-      fetch: fetcher,
-    });
-    const { policy } = preflightInputs(f, start);
-    const options = { ...f.options, session, marketPreflight: { policy, now: () => now } };
-    const result = await dispatchOrderAttemptMockOnce(options);
-    expect(calendarReads).toBe(2);
-    expect(quoteReads).toBe(2);
-    if (scenario === 'ready') {
-      expect(post).toHaveBeenCalledTimes(1);
-      expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe('acknowledged');
-    } else {
-      expect(post).not.toHaveBeenCalled();
-      expect(result).toMatchObject({
-        preflightBlockers: expect.arrayContaining([
-          scenario === 'close' ? 'MARKET_SESSION_CLOSED' : scenario === 'stale' ? 'QUOTE_STALE_OR_INVALID' : 'STOPPED',
-        ]),
-      });
-      expect(result.snapshot.state.attempts[0]?.result).toMatchObject({ outcome: 'not-sent', code: 'CANCELLED' });
-      expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
+it
+  .skipIf(!enabled)
+  .each([
+    'ready',
+    'close',
+    'stale',
+    'pause',
+    'krx-halted',
+    'nxt-halted',
+    'symbol-unverified',
+    'local-stop',
+    'db-gap',
+    'in-flight',
+  ] as const)('가짜 POST 직전 재검증 %s는 최신 시세·세션·계좌 상태만 사용한다', async (scenario) => {
+  const f = await fixture(true);
+  const before = await store.read(f.accountId);
+  const start = Date.parse(before.journal.at(-1)!.at);
+  const date = marketTradingDate(start, 'KR');
+  const midnight = Date.parse(`${date}T00:00:00+09:00`);
+  const iso = (value: number) => new Date(value).toISOString();
+  let now = start;
+  const end = Math.min(start + 2000, midnight + 86_400_000);
+  const regular = { startTime: iso(Math.max(start - 10_000, midnight)), endTime: iso(end) };
+  let calendarReads = 0;
+  let quoteReads = 0;
+  let instrumentReads = 0;
+  let boundaryTriggered = false;
+  const controller = new AbortController();
+  const post = vi.fn(async () => {
+    expect((await other.read(f.accountId)).state.attempts[0]).toMatchObject({ attemptId: f.attemptId, result: null });
+    if (scenario === 'in-flight') {
+      const current = await other.read(f.accountId);
+      await other.record(f.accountId, command(current, { kind: 'pause' }));
+      controller.abort();
+      throw new Error('FIXTURE_IN_FLIGHT_ABORT');
     }
-    const calls = fetcher.mock.calls.length;
-    expect((await dispatchOrderAttemptMockOnce(options)).mockWriterInvoked).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(calls);
-  },
-);
+    return json({ result: { orderId: 'mock-guard-order', clientOrderId: f.intent.request.clientOrderId } });
+  });
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    const target = new URL(url);
+    expect(target.origin).toBe('https://toss-writer.invalid');
+    switch (target.pathname) {
+      case '/oauth2/token':
+        return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+      case '/api/v1/market-calendar/KR':
+        expect(init.method).toBe('GET');
+        calendarReads++;
+        return json({
+          result: {
+            today: { date, integrated: { preMarket: null, regularMarket: regular, afterMarket: null } },
+            previousBusinessDay: { date: iso(midnight + 9 * 3600000 - 86400000).slice(0, 10), integrated: null },
+            nextBusinessDay: { date: iso(midnight + 9 * 3600000 + 86400000).slice(0, 10), integrated: null },
+          },
+        });
+      case '/api/v1/prices':
+        expect(init.method).toBe('GET');
+        quoteReads++;
+        if (quoteReads === 2) {
+          if (scenario === 'close') now = end;
+          if (scenario === 'pause') {
+            const current = await other.read(f.accountId);
+            await other.record(f.accountId, command(current, { kind: 'pause' }));
+          }
+        }
+        return json({
+          result: [
+            {
+              symbol: '005930',
+              lastPrice: '70000',
+              currency: 'KRW',
+              timestamp: iso(now - (quoteReads === 2 && scenario === 'stale' ? 6000 : 0)),
+            },
+          ],
+        });
+      case '/api/v1/stocks': {
+        expect(init.method).toBe('GET');
+        expect(target.searchParams.get('symbols')).toBe('005930');
+        instrumentReads++;
+        const detail =
+          instrumentReads === 2
+            ? {
+                ...stockFixture.koreanMarketDetail,
+                krxTradingSuspended: scenario === 'krx-halted',
+                nxtTradingSuspended: scenario === 'symbol-unverified' ? null : scenario === 'nxt-halted',
+              }
+            : stockFixture.koreanMarketDetail;
+        return json({ result: [{ ...stockFixture, koreanMarketDetail: detail }] });
+      }
+      case '/api/v1/orders':
+        expect(init.method).toBe('POST');
+        return post();
+      default:
+        throw new Error('FIXTURE_ROUTE');
+    }
+  });
+  const session = createTossOrderMockSession({
+    clientId: 'fake-client',
+    clientSecret: 'fake-secret',
+    fetch: fetcher,
+    signal: controller.signal,
+  });
+  const boundaryStore = {
+    ...store,
+    async read(accountId: unknown) {
+      const snapshot = await store.read(accountId);
+      if (!boundaryTriggered && instrumentReads === 2 && (scenario === 'local-stop' || scenario === 'db-gap')) {
+        boundaryTriggered = true;
+        await other.record(f.accountId, command(snapshot, { kind: 'pause' }));
+        if (scenario === 'local-stop') controller.abort();
+      }
+      return snapshot;
+    },
+  };
+  const { policy } = preflightInputs(f, start);
+  const options = { ...f.options, store: boundaryStore, session, marketPreflight: { policy, now: () => now } };
+  const result = await dispatchOrderAttemptMockOnce(options);
+  expect(calendarReads).toBe(2);
+  expect(quoteReads).toBe(2);
+  expect(instrumentReads).toBe(2);
+  expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
+  if (scenario === 'ready' || scenario === 'db-gap' || scenario === 'in-flight') {
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe(
+      scenario === 'in-flight' ? 'unknown' : 'acknowledged',
+    );
+    expect(result.snapshot.state.paused).toBe(scenario !== 'ready');
+  } else {
+    expect(post).not.toHaveBeenCalled();
+    const expectedBlocker = {
+      close: 'MARKET_SESSION_CLOSED',
+      stale: 'QUOTE_STALE_OR_INVALID',
+      pause: 'STOPPED',
+      'krx-halted': 'INSTRUMENT_RESTRICTED',
+      'nxt-halted': 'INSTRUMENT_RESTRICTED',
+      'symbol-unverified': 'INSTRUMENT_UNVERIFIED',
+      'local-stop': undefined,
+    }[scenario];
+    if (expectedBlocker) expect(result).toMatchObject({ preflightBlockers: expect.arrayContaining([expectedBlocker]) });
+    expect(result.snapshot.state.attempts[0]?.result).toMatchObject({ outcome: 'not-sent', code: 'CANCELLED' });
+  }
+  const calls = fetcher.mock.calls.length;
+  expect((await dispatchOrderAttemptMockOnce(options)).mockWriterInvoked).toBe(false);
+  expect(fetcher).toHaveBeenCalledTimes(calls);
+});
