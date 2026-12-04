@@ -364,7 +364,7 @@ it.skipIf(!enabled)('지정가를 넘는 매수 관측은 보존하되 기장하
   expect((await other.read(f.id)).state.attempts[0]!.fills?.observations[0]!.observation).toEqual(observation);
 });
 
-async function resourceFixture(side: 'BUY' | 'SELL' = 'BUY', ownQuantity = '0') {
+async function resourceFixture(side: 'BUY' | 'SELL' = 'BUY', ownQuantity = '0', manualOnly = false) {
   const input = orderAttemptFixture();
   input.context.source = 'mock-resource-v1';
   input.intent.request.side = side;
@@ -380,10 +380,12 @@ async function resourceFixture(side: 'BUY' | 'SELL' = 'BUY', ownQuantity = '0') 
       opening: {
         cash,
         manual: [{ instrument, quantity: '10' }],
-        managed: [
-          { instrument, strategyId: f.intent.strategyId, quantity: ownQuantity },
-          { instrument, strategyId: randomUUID(), quantity: '4' },
-        ],
+        managed: manualOnly
+          ? []
+          : [
+              { instrument, strategyId: f.intent.strategyId, quantity: ownQuantity },
+              { instrument, strategyId: randomUUID(), quantity: '4' },
+            ],
       },
     }),
   );
@@ -392,7 +394,7 @@ async function resourceFixture(side: 'BUY' | 'SELL' = 'BUY', ownQuantity = '0') 
     scopeHash: f.context.scopeHash,
     observedAt,
     cash,
-    holdings: [{ instrument, quantity: String(14 + Number(ownQuantity)) }],
+    holdings: [{ instrument, quantity: manualOnly ? '10' : String(14 + Number(ownQuantity)) }],
   };
   const observed = await store.record(
     f.id,
@@ -407,6 +409,67 @@ async function resourceFixture(side: 'BUY' | 'SELL' = 'BUY', ownQuantity = '0') 
     claim: attemptCommand(active.snapshot, { ...f.claim.data, epoch: active.snapshot.state.epoch }),
   };
 }
+it.skipIf(!enabled)('수동 보유를 보호하고 대사된 매수 기장만 같은 전략의 소유 수량으로 표시한다', async () => {
+  const f = await resourceFixture('BUY', '0', true);
+  const instrument = f.intent.request.instrument;
+  const query = { instrument, strategyId: f.intent.strategyId, quantity: '2' };
+  const inspect = (overrides: Partial<typeof query> = {}) =>
+    other.inspectSellOwnership(f.id, { ...query, ...overrides });
+  expect(await inspect()).toMatchObject({ status: 'insufficient', executionEnabled: false, canResume: false });
+  const held = await store.record(
+    f.id,
+    attemptCommand(f.opened, { kind: 'resource-reserve', intentId: f.intent.intentId, cashBudget: '350020' }),
+  );
+  const fill = await fillFixture({ ...f, claim: attemptCommand(held.snapshot, f.claim.data) });
+  const observed = await store.record(
+    f.id,
+    attemptCommand(fill.snapshot, { kind: 'observe-fill', attemptId: f.attemptId, observation: fill.observation }),
+  );
+  expect((await inspect()).status).toBe('unbooked-attempt');
+  const applied = await store.record(
+    f.id,
+    attemptCommand(observed.snapshot, { kind: 'apply-fill', attemptId: f.attemptId, observationSequence: 1 }),
+  );
+  expect((await inspect()).status).toBe('unreconciled');
+  const reconciled = await store.record(
+    f.id,
+    attemptCommand(applied.snapshot, {
+      kind: 'resource-observe',
+      observation: {
+        ...f.observation,
+        observedAt: applied.event.at,
+        cash: { ...f.observation.cash, KRW: '259993' },
+        holdings: [{ instrument, quantity: '12' }],
+      },
+    }),
+  );
+  expect(await inspect()).toEqual({
+    status: 'sufficient',
+    executionEnabled: false,
+    ownershipVerified: false,
+    canApplyToLedger: false,
+    canResend: false,
+    canResume: false,
+  });
+  expect((await inspect({ quantity: '3' })).status).toBe('insufficient');
+  expect((await inspect({ strategyId: randomUUID() })).status).toBe('insufficient');
+  expect((await inspect({ instrument: { market: 'US', symbol: 'AAPL' } })).status).toBe('insufficient');
+  const after = await other.read(f.id);
+  expect(after.stateHash).toBe(reconciled.snapshot.stateHash);
+  expect(after.state.resources?.balances).toMatchObject({
+    manual: [{ instrument, quantity: '10' }],
+    managed: [{ instrument, strategyId: f.intent.strategyId, quantity: '2' }],
+  });
+});
+it.skipIf(!enabled)('주입된 초기 전략 수량과 소수 주문 수량은 소유권 검토에서 거부한다', async () => {
+  const f = await resourceFixture('SELL', '5');
+  const query = { instrument: f.intent.request.instrument, strategyId: f.intent.strategyId, quantity: '1' };
+  expect((await other.inspectSellOwnership(f.id, query)).status).toBe('opening-unverified');
+  await expect(other.inspectSellOwnership(f.id, { ...query, quantity: '0.5' })).rejects.toThrow(
+    'ORDER_ATTEMPT_INPUT_INVALID',
+  );
+  expect((await other.read(f.id)).stateHash).toBe(f.opened.stateHash);
+});
 it.skipIf(!enabled)('현금 예약 뒤에만 시도를 만들고 첫 매수 기장을 자원과 원자적으로 반영한다', async () => {
   const f = await resourceFixture();
   await expect(store.record(f.id, f.claim)).rejects.toThrow('ORDER_ATTEMPT_RESOURCE_UNAVAILABLE');

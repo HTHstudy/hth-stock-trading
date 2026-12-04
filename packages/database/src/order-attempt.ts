@@ -1,8 +1,13 @@
 import { z } from 'zod';
 import { asc, eq, sql } from 'drizzle-orm';
-import { orderAttemptContextSchema, orderAttemptCommandSchema, storedOrderAttemptEventSchema } from '@hth/contracts';
+import {
+  durableOrderRequestSchema,
+  orderAttemptContextSchema,
+  orderAttemptCommandSchema,
+  storedOrderAttemptEventSchema,
+} from '@hth/contracts';
 import type { StoredOrderAttemptEvent } from '@hth/contracts';
-import { evolveOrderAttempt, initialOrderAttemptState } from '@hth/trading';
+import { evolveOrderAttempt, initialOrderAttemptState, requireReconciledAttemptResources } from '@hth/trading';
 import type { createDatabase } from './index.js';
 import { orderAttemptStopChannel, withOrderAttemptStopWatch } from './order-attempt-stop-watch.js';
 import { checkOrderAttemptProof } from './order-attempt-proof.js';
@@ -17,6 +22,11 @@ const safety = {
   canResume: false,
 } as const;
 const uuid = z.uuid().transform((v) => v.toLowerCase());
+const sellReview = z.strictObject({
+  strategyId: uuid,
+  instrument: durableOrderRequestSchema.shape.instrument,
+  quantity: durableOrderRequestSchema.shape.quantity,
+});
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   const p = schema.safeParse(input);
   if (!p.success) throw new Error('ORDER_ATTEMPT_INPUT_INVALID');
@@ -157,6 +167,16 @@ export function createOrderAttemptTestStore(database: ReturnType<typeof createDa
     if (head !== account.headHash) fail();
     return { context: ctx.data, version: account.version, stateHash: head, state, journal, ...safety };
   }
+  async function databaseTime(tx: Tx) {
+    const time = await tx.execute<{ milliseconds: string }>(
+      sql`SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint::text AS milliseconds`,
+    );
+    const milliseconds = time.rows[0]?.milliseconds;
+    if (!milliseconds || !/^\d{1,15}$/.test(milliseconds)) fail();
+    const at = new Date(Number(milliseconds)).toISOString();
+    if (!z.iso.datetime().safeParse(at).success) fail();
+    return at;
+  }
   return {
     watchStop<T>(rawAccountId: unknown, operation: Parameters<typeof withOrderAttemptStopWatch<T>>[2]) {
       return withOrderAttemptStopWatch(connectionString, parse(uuid, rawAccountId), operation);
@@ -178,6 +198,45 @@ export function createOrderAttemptTestStore(database: ReturnType<typeof createDa
       const accountId = parse(uuid, raw);
       return transaction((tx) => load(tx, accountId));
     },
+    async inspectSellOwnership(rawAccountId: unknown, input: unknown) {
+      const accountId = parse(uuid, rawAccountId);
+      const query = parse(sellReview, input);
+      return transaction(async (tx) => {
+        const { state, journal } = await load(tx, accountId);
+        const opening = journal.find(({ data }) => data.kind === 'resource-opening')?.data;
+        const result = (
+          status: 'opening-unverified' | 'unbooked-attempt' | 'unreconciled' | 'sufficient' | 'insufficient',
+        ) => ({
+          status,
+          ...safety,
+        });
+        if (!state.resources || opening?.kind !== 'resource-opening' || opening.opening.managed.length)
+          return result('opening-unverified');
+        if (
+          state.attempts.some(
+            ({ result, fills }) =>
+              result?.outcome !== 'not-sent' && (!fills || fills.observations.length !== fills.appliedCount),
+          )
+        )
+          return result('unbooked-attempt');
+        const at = await databaseTime(tx);
+        if (Date.parse(at) < Date.parse(journal.at(-1)!.at)) return result('unreconciled');
+        try {
+          requireReconciledAttemptResources(state.resources, at);
+        } catch (error) {
+          if (error instanceof Error && error.message === 'ORDER_ATTEMPT_RESOURCE_UNRECONCILED')
+            return result('unreconciled');
+          throw error;
+        }
+        const held = state.resources.balances.managed.find(
+          ({ instrument, strategyId }) =>
+            strategyId === query.strategyId &&
+            instrument.market === query.instrument.market &&
+            instrument.symbol === query.instrument.symbol,
+        );
+        return result(BigInt(held?.quantity ?? '0') >= BigInt(query.quantity) ? 'sufficient' : 'insufficient');
+      });
+    },
     async record(rawAccountId: unknown, input: unknown) {
       const accountId = parse(uuid, rawAccountId),
         command = parse(orderAttemptCommandSchema, input);
@@ -192,13 +251,7 @@ export function createOrderAttemptTestStore(database: ReturnType<typeof createDa
         if (command.expectedVersion !== before.version || command.expectedStateHash !== before.stateHash)
           throw new Error('ORDER_ATTEMPT_STALE');
         if (before.version >= 512) throw new Error('ORDER_ATTEMPT_LIMIT');
-        const time = await tx.execute<{ milliseconds: string }>(
-          sql`SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint::text AS milliseconds`,
-        );
-        const milliseconds = time.rows[0]?.milliseconds;
-        if (!milliseconds || !/^\d{1,15}$/.test(milliseconds)) fail();
-        const at = new Date(Number(milliseconds)).toISOString();
-        if (!at || !z.iso.datetime().safeParse(at).success) fail();
+        const at = await databaseTime(tx);
         const last = before.journal.at(-1);
         if (last && Date.parse(at) < Date.parse(last.at)) throw new Error('ORDER_ATTEMPT_CLOCK_REGRESSION');
         checkOrderAttemptProof(before.context, before.journal, command.operationId, command.data);
