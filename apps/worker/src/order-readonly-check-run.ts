@@ -4,14 +4,21 @@ import { BrokerError } from '@hth/broker';
 import { createTossReadonlyBroker } from '@hth/broker/toss';
 import { paperModeSchema } from '@hth/contracts';
 import { createDatabase } from '@hth/database';
-import { inspectReadonlyOrderInputs } from './order-readonly-check.js';
+import { inspectReadonlyOrderInputs, parseReadonlyOrderScenario } from './order-readonly-check.js';
 import { parseReadonlyConnectionConfig, parseReadonlySymbols } from './readonly-config.js';
 
 const service = 'order-readonly-check';
 async function main() {
   if (!paperModeSchema.safeParse(process.env.TRADING_MODE).success) throw new Error('TRADING_MODE_INVALID');
   const { values, tokens } = parseArgs({
-    options: { check: { type: 'boolean' }, symbols: { type: 'string' } },
+    options: {
+      check: { type: 'boolean' },
+      symbols: { type: 'string' },
+      side: { type: 'string' },
+      quantity: { type: 'string' },
+      'limit-price': { type: 'string' },
+      'max-order-amount': { type: 'string' },
+    },
     strict: true,
     allowPositionals: false,
     tokens: true,
@@ -20,10 +27,29 @@ async function main() {
     console.info(JSON.stringify({ service, state: 'preview', executionEnabled: false }));
     return;
   }
-  if (tokens.length !== 2 || !values.check || !values.symbols) throw new Error('INVALID_OPTIONS');
+  const names = tokens.flatMap((token) => (token.kind === 'option' ? [token.name] : []));
+  if (
+    names.length !== tokens.length ||
+    new Set(names).size !== names.length ||
+    ![2, 6].includes(tokens.length) ||
+    !values.check ||
+    !values.symbols
+  )
+    throw new Error('INVALID_OPTIONS');
   const targets = parseReadonlySymbols(values.symbols);
   if (targets.length > 2 || new Set(targets.map(({ market }) => market)).size !== targets.length)
     throw new Error('INVALID_OPTIONS');
+
+  if (tokens.length === 6 && targets.length !== 1) throw new Error('INVALID_OPTIONS');
+  const scenario =
+    tokens.length === 6
+      ? parseReadonlyOrderScenario(targets[0]!, {
+          side: values.side,
+          quantity: values.quantity,
+          limitPrice: values['limit-price'],
+          maxOrderAmount: values['max-order-amount'],
+        })
+      : undefined;
 
   const config = parseReadonlyConnectionConfig(process.env);
   const database = createDatabase(config.DATABASE_URL);
@@ -44,7 +70,7 @@ async function main() {
           clientSecret: config.TOSS_CLIENT_SECRET,
           signal,
         });
-        return await inspectReadonlyOrderInputs(broker, targets, signal);
+        return await inspectReadonlyOrderInputs(broker, targets, signal, Date.now, scenario);
       } finally {
         lifetime.abort();
       }
@@ -64,6 +90,7 @@ main().catch((error: unknown) => {
   const known = [
     'TRADING_MODE_INVALID',
     'INVALID_OPTIONS',
+    'ORDER_READONLY_SCENARIO_INVALID',
     'READONLY_SYMBOLS_INVALID',
     'READONLY_CONFIGURATION_INVALID',
     'ACCOUNT_SELECTION_REQUIRED',

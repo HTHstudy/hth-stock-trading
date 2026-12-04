@@ -1,3 +1,6 @@
+import { Decimal } from 'decimal.js';
+import { z } from 'zod';
+import { durableOrderRequestSchema } from '@hth/contracts';
 import type { BrokerOrderLookup, BrokerSellableQuantityLookup, ReadonlyBroker } from '@hth/broker';
 import type { InstrumentId } from '@hth/contracts';
 import { collectOrderMarketEvidence, orderQuoteIsFresh } from './order-attempt-preflight.js';
@@ -10,6 +13,36 @@ type ReadonlyOrderBroker = Pick<
   BrokerSellableQuantityLookup;
 const maxAgeMs = 30_000;
 
+const Money = Decimal.clone({ precision: 100 });
+type Scenario = { side: 'BUY' | 'SELL'; quantity: string; limitPrice: string; maxOrderAmount: string };
+const scenarioSchema = z.strictObject({
+  side: z.enum(['BUY', 'SELL']),
+  quantity: z.string(),
+  limitPrice: z.string(),
+  maxOrderAmount: z
+    .string()
+    .regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/)
+    .max(30)
+    .refine((value) => /[1-9]/.test(value)),
+});
+
+export function parseReadonlyOrderScenario(target: InstrumentId, input: unknown): Scenario {
+  const parsed = scenarioSchema.safeParse(input);
+  if (
+    !parsed.success ||
+    !durableOrderRequestSchema.safeParse({
+      instrument: target,
+      profile: 'limit-day-integer-v1',
+      clientOrderId: '00000000-0000-4000-8000-000000000001',
+      side: parsed.data.side,
+      quantity: parsed.data.quantity,
+      limitPrice: parsed.data.limitPrice,
+    }).success
+  )
+    throw new Error('ORDER_READONLY_SCENARIO_INVALID');
+  return parsed.data;
+}
+
 function availability(value: string) {
   if (!/^\d+(?:\.\d+)?$/.test(value) || value.length > 30) return 'unverified';
   return /[1-9]/.test(value) ? 'positive' : 'zero';
@@ -21,7 +54,12 @@ export async function inspectReadonlyOrderInputs(
   targets: readonly InstrumentId[],
   signal: AbortSignal,
   now = Date.now,
+  scenarioInput?: unknown,
 ) {
+  const target = targets[0];
+  if (scenarioInput !== undefined && (targets.length !== 1 || !target))
+    throw new Error('ORDER_READONLY_SCENARIO_INVALID');
+  const scenario = scenarioInput === undefined ? null : parseReadonlyOrderScenario(target!, scenarioInput);
   type AccountBlocker =
     'ACCOUNT_READ_FAILED' | 'ACCOUNT_DATA_STALE' | 'OPEN_ORDERS_PRESENT' | 'ACCOUNT_DATA_UNVERIFIED';
   async function read<T>(operation: () => Promise<T>): Promise<T> {
@@ -41,13 +79,20 @@ export async function inspectReadonlyOrderInputs(
     const accountBlockers: AccountBlocker[] = [];
     let buyingPower: ReturnType<typeof availability> = 'unverified';
     let sellableQuantity: ReturnType<typeof availability> = 'unverified';
+    let fundsAmount: string | null = null;
+    let sellableAmount: string | null = null;
     let openOrders: 'unknown' | 'none-observed' | 'present' = 'unknown';
     try {
       const funds = await read(() => broker.getBuyingPower(account, currency));
-      if (funds.currency === currency) buyingPower = availability(funds.amount);
+      if (funds.currency === currency) {
+        buyingPower = availability(funds.amount);
+        if (buyingPower !== 'unverified') fundsAmount = funds.amount;
+      }
       const sellable = await read(() => broker.getSellableQuantity(account, target));
-      if (sellable.instrument.market === target.market && sellable.instrument.symbol === target.symbol)
+      if (sellable.instrument.market === target.market && sellable.instrument.symbol === target.symbol) {
         sellableQuantity = availability(sellable.quantity);
+        if (sellableQuantity !== 'unverified') sellableAmount = sellable.quantity;
+      }
       const orders = await read(() => broker.getOrders(account, { group: 'OPEN' }));
       if (orders.requestedGroup === 'OPEN' && !orders.hasNext && orders.nextCursor === null)
         openOrders = orders.orders.length > 0 ? 'present' : 'none-observed';
@@ -87,6 +132,20 @@ export async function inspectReadonlyOrderInputs(
         : quoteStatus === 'stale-or-invalid'
           ? ['QUOTE_STALE_OR_INVALID']
           : [];
+    const sizingBlockers: string[] = [];
+    let comparison: 'sufficient' | 'insufficient' | 'unverified' = 'unverified';
+    if (scenario) {
+      if (new Money(scenario.quantity).mul(scenario.limitPrice).gt(scenario.maxOrderAmount))
+        sizingBlockers.push('ORDER_LIMIT_EXCEEDED');
+      const required = scenario.side === 'BUY' ? scenario.maxOrderAmount : scenario.quantity;
+      const available = scenario.side === 'BUY' ? fundsAmount : sellableAmount;
+      if (available !== null && !accountBlockers.includes('ACCOUNT_DATA_STALE')) {
+        comparison = new Money(available).gte(required) ? 'sufficient' : 'insufficient';
+      }
+      if (comparison === 'unverified') sizingBlockers.push('ORDER_RESOURCE_UNVERIFIED');
+      else if (comparison === 'insufficient')
+        sizingBlockers.push(scenario.side === 'BUY' ? 'BUYING_POWER_INSUFFICIENT' : 'SELLABLE_QUANTITY_INSUFFICIENT');
+    }
     rows.push({
       instrument: target,
       currency,
@@ -94,7 +153,8 @@ export async function inspectReadonlyOrderInputs(
       buyingPower,
       sellableQuantity,
       openOrders,
-      blockers: [...marketBlockers, ...quoteBlockers, ...accountBlockers],
+      ...(scenario ? { scenario: { ...scenario, resourceComparison: comparison } } : {}),
+      blockers: [...marketBlockers, ...quoteBlockers, ...accountBlockers, ...sizingBlockers],
     });
   }
   return { rows, executionEnabled: false as const, canResume: false as const };

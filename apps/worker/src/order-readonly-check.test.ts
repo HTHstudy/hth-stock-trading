@@ -107,3 +107,43 @@ it('puts a stale quote in the blocker list even when the other reads pass', asyn
   );
   expect(result.rows[0]).toMatchObject({ quoteStatus: 'stale-or-invalid', blockers: ['QUOTE_STALE_OR_INVALID'] });
 });
+
+const sample = { side: 'BUY', quantity: '1', limitPrice: '70000', maxOrderAmount: '70100' } as const;
+
+it('compares the full cash budget rather than reporting positive buying power as sufficient', async () => {
+  const f = fixture();
+  const result = await inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time, {
+    ...sample,
+    limitPrice: '8123456',
+    maxOrderAmount: '8123457',
+  });
+  expect(result.rows[0]).toMatchObject({
+    buyingPower: 'positive',
+    scenario: { resourceComparison: 'insufficient' },
+    blockers: ['BUYING_POWER_INSUFFICIENT'],
+  });
+});
+
+it('rejects the sell by quantity and separately reports that the order exceeds the cap', async () => {
+  const f = fixture();
+  const result = await inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time, {
+    ...sample,
+    side: 'SELL',
+    maxOrderAmount: '69999',
+  });
+  expect(result.rows[0]).toMatchObject({
+    scenario: { resourceComparison: 'insufficient' },
+    blockers: ['ORDER_LIMIT_EXCEEDED', 'SELLABLE_QUANTITY_INSUFFICIENT'],
+  });
+});
+
+it('rejects an invalid hypothetical quantity before querying the account', async () => {
+  const f = fixture();
+  await expect(
+    inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time, {
+      ...sample,
+      quantity: '0.5',
+    }),
+  ).rejects.toThrow('ORDER_READONLY_SCENARIO_INVALID');
+  expect(f.fetcher).not.toHaveBeenCalled();
+});
