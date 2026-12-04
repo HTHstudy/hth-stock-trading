@@ -32,7 +32,7 @@ const command = (snapshot: { version: number; stateHash: string }, data: OrderAt
 });
 const json = (value: unknown) =>
   new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } });
-async function fixture(withResources = false, recoveryPublicKey?: string) {
+async function fixture(withResources = false, recoveryPublicKey?: string, market: 'KR' | 'US' = 'KR') {
   const accountId = randomUUID(),
     ownerId = randomUUID(),
     attemptId = randomUUID();
@@ -44,10 +44,10 @@ async function fixture(withResources = false, recoveryPublicKey?: string) {
     request: {
       profile: 'limit-day-integer-v1',
       clientOrderId: randomUUID(),
-      instrument: { market: 'KR', symbol: '005930' },
+      instrument: { market, symbol: market === 'KR' ? '005930' : 'AAPL' },
       side: 'BUY',
       quantity: '5',
-      limitPrice: '70000',
+      limitPrice: market === 'KR' ? '70000' : '100',
     },
     expiresAt: new Date(Date.now() + 600000).toISOString(),
     internalOpening: { quantity: '0', amount: '0', commission: '0', tax: '0' },
@@ -60,7 +60,7 @@ async function fixture(withResources = false, recoveryPublicKey?: string) {
     scopeHash,
     ...(recoveryPublicKey ? { recoveryPublicKey } : {}),
   });
-  const cash = { KRW: '400000', USD: '0' };
+  const cash = { KRW: '400000', USD: market === 'US' ? '800' : '0' };
   if (withResources) {
     const opening = await store.record(
       accountId,
@@ -81,7 +81,11 @@ async function fixture(withResources = false, recoveryPublicKey?: string) {
     snapshot = (
       await store.record(
         accountId,
-        command(snapshot, { kind: 'resource-reserve', intentId: intent.intentId, cashBudget: '351000' }),
+        command(snapshot, {
+          kind: 'resource-reserve',
+          intentId: intent.intentId,
+          cashBudget: market === 'KR' ? '351000' : '501',
+        }),
       )
     ).snapshot;
   const opened = await store.record(accountId, command(await store.read(accountId), { kind: 'open', ownerId }));
@@ -867,4 +871,228 @@ it.skipIf(!enabled)('계좌별 DB 정지 알림은 구독 중인 해당 전송�
     ]);
     expect(signal.aborted).toBe(true);
   });
+});
+
+it
+  .skipIf(!enabled)
+  .each(
+    (['KR', 'US'] as const).flatMap((market) =>
+      (['release-remainder', 'stop-before-post', 'response-lost'] as const).map((scenario) => ({ market, scenario })),
+    ),
+  )('국내·미국 주문 통합 리허설 $market / $scenario', async ({ market, scenario }) => {
+  const kr = market === 'KR';
+  const f = await fixture(true, undefined, market);
+  const { instrument, limitPrice, quantity } = f.intent.request;
+  const currency = kr ? 'KRW' : 'USD';
+  const maximum = kr ? '351000' : '501';
+  const amount = kr ? '140000' : '200';
+  const commission = kr ? '7' : '0.35';
+  const expectedCash = kr ? { KRW: '259993', USD: '0' } : { KRW: '400000', USD: '599.65' };
+  const expectedRelease = kr ? '210993' : '300.65';
+  const before = await store.read(f.accountId);
+  const at = Date.parse(before.journal.at(-1)!.at);
+  const day = marketTradingDate(at, market);
+  const iso = (value: number) => new Date(value).toISOString();
+  const timeOnDay = (offset: number, fallback: number) =>
+    marketTradingDate(at + offset, market) === day ? at + offset : fallback;
+  const regular = { startTime: iso(timeOnDay(-2000, at)), endTime: iso(timeOnDay(2000, at + 1)) };
+  const baseDay = Date.parse(`${day}T00:00:00Z`);
+  const calendarDay = (date: string, session: typeof regular | null) =>
+    kr
+      ? { date, integrated: session ? { preMarket: null, regularMarket: session, afterMarket: null } : null }
+      : { date, dayMarket: null, preMarket: null, regularMarket: session, afterMarket: null };
+
+  let marketReads = 0;
+  let posts = 0;
+  let orderedAt: string | null = null;
+  let canceledAt: string | null = null;
+  const orderId = `rehearsal-${f.attemptId}`;
+  const broker = {
+    clientId: 'fake-client',
+    clientSecret: 'fake-secret',
+    fetch: vi.fn(async (url: string, init: RequestInit) => {
+      const target = new URL(url);
+      expect(target.origin).toBe('https://toss-writer.invalid');
+      if (target.pathname === '/oauth2/token')
+        return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+      if (target.pathname === '/api/v1/orders') {
+        expect(init.method).toBe('POST');
+        posts++;
+        expect(JSON.parse(String(init.body))).toMatchObject({
+          symbol: instrument.symbol,
+          price: limitPrice,
+          quantity,
+          clientOrderId: f.intent.request.clientOrderId,
+        });
+        const persisted = await other.read(f.accountId);
+        expect(persisted.state.attempts[0]).toMatchObject({ attemptId: f.attemptId, result: null });
+        orderedAt = persisted.state.attempts[0]!.claimedAt;
+        if (scenario === 'response-lost') throw new Error('FIXTURE_ACK_RESPONSE_LOST');
+        return json({ result: { orderId, clientOrderId: f.intent.request.clientOrderId } });
+      }
+      expect(init.method).toBe('GET');
+      if (target.pathname === `/api/v1/market-calendar/${market}`) {
+        expect(target.searchParams.get('date')).toBe(day);
+        return json({
+          result: {
+            today: calendarDay(day, regular),
+            previousBusinessDay: calendarDay(iso(baseDay - 86400000).slice(0, 10), null),
+            nextBusinessDay: calendarDay(iso(baseDay + 86400000).slice(0, 10), null),
+          },
+        });
+      }
+      if (target.pathname === '/api/v1/prices') {
+        expect(target.searchParams.get('symbols')).toBe(instrument.symbol);
+        return json({ result: [{ symbol: instrument.symbol, currency, lastPrice: limitPrice, timestamp: iso(at) }] });
+      }
+      if (target.pathname === '/api/v1/stocks') {
+        marketReads++;
+        expect(target.searchParams.get('symbols')).toBe(instrument.symbol);
+        if (marketReads === 2 && scenario === 'stop-before-post')
+          await other.record(f.accountId, command(await other.read(f.accountId), { kind: 'pause' }));
+        return json({
+          result: [
+            {
+              ...stockFixture,
+              symbol: instrument.symbol,
+              currency,
+              market: kr ? 'KOSPI' : 'NASDAQ',
+              koreanMarketDetail: kr ? stockFixture.koreanMarketDetail : null,
+            },
+          ],
+        });
+      }
+      expect(target.pathname).toBe(`/api/v1/orders/${orderId}`);
+      expect(orderedAt).not.toBeNull();
+      return json({
+        result: {
+          orderId,
+          symbol: instrument.symbol,
+          side: 'BUY',
+          orderType: 'LIMIT',
+          timeInForce: 'DAY',
+          price: limitPrice,
+          quantity,
+          currency,
+          orderedAt,
+          status: canceledAt ? 'CANCELED' : 'PARTIAL_FILLED',
+          canceledAt,
+          execution: {
+            filledQuantity: '2',
+            averageFilledPrice: limitPrice,
+            filledAmount: amount,
+            commission,
+            tax: '0',
+            filledAt: orderedAt,
+            settlementDate: null,
+          },
+        },
+      });
+    }),
+  };
+  const dispatchOptions = {
+    ...f.options,
+    broker,
+    marketPreflight: {
+      policy: { accountId: f.accountId, instrument, currency, maxOrderAmount: maximum, maxQuoteAgeMs: 5000 },
+      now: () => at,
+    },
+  };
+  const first = await dispatchStopWatchedMockOrderOnce(dispatchOptions);
+  expect(marketReads).toBe(2);
+  expect(posts).toBe(scenario === 'stop-before-post' ? 0 : 1);
+  const recovered = await other.read(f.accountId);
+  const ioCount = broker.fetch.mock.calls.length;
+  const replay = await dispatchStopWatchedMockOrderOnce({ ...dispatchOptions, store: other });
+  expect(replay.mockWriterInvoked).toBe(false);
+  expect(broker.fetch).toHaveBeenCalledTimes(ioCount);
+  expect(replay.snapshot.stateHash).toBe(first.snapshot.stateHash);
+  expect(recovered.state.resources?.reservation).toEqual(before.state.resources?.reservation);
+
+  const release = { kind: 'resource-release', intentId: f.intent.intentId, reason: 'not-sent' } as const;
+  if (scenario === 'stop-before-post') {
+    expect(recovered.state.attempts[0]?.result?.outcome).toBe('not-sent');
+    const cleared = await other.record(f.accountId, command(recovered, release));
+    expect(cleared.snapshot.state.resources).toMatchObject({
+      reservation: null,
+      balances: before.state.resources?.balances,
+    });
+    return;
+  }
+  const paused = await other.record(f.accountId, command(recovered, { kind: 'pause' }));
+  if (scenario === 'response-lost') {
+    expect(await readMockOrderRecoveryStatus(other, { accountId: f.accountId, attemptId: f.attemptId })).toMatchObject({
+      basis: 'unknown',
+      nextStep: 'provider-correlation-required',
+      reservationHeld: true,
+      canResend: false,
+    });
+    await expect(other.record(f.accountId, command(paused.snapshot, release))).rejects.toThrow(
+      'ORDER_ATTEMPT_RESOURCE_RELEASE_BLOCKED',
+    );
+    expect((await other.read(f.accountId)).stateHash).toBe(paused.snapshot.stateHash);
+    return;
+  }
+
+  const detailSession = createTossOrderMockSession(broker);
+  const lookup = async (checkpoint: typeof paused.snapshot) => {
+    const detail = await collectMockOrderRecoveryDetail(other, detailSession, {
+      accountId: f.accountId,
+      attemptId: f.attemptId,
+      operationId: randomUUID(),
+      expectedVersion: checkpoint.version,
+      expectedStateHash: checkpoint.stateHash,
+    });
+    if (detail.event.data.kind !== 'recovery-detail' || detail.event.data.evidence.outcome !== 'observed')
+      throw new Error('FIXTURE_DETAIL_MISSING');
+    return { snapshot: detail.snapshot, observation: detail.event.data.evidence.observation };
+  };
+  const partial = await lookup(paused.snapshot);
+  const observed = await other.record(
+    f.accountId,
+    command(partial.snapshot, { kind: 'observe-fill', attemptId: f.attemptId, observation: partial.observation }),
+  );
+  const applied = await other.record(
+    f.accountId,
+    command(observed.snapshot, { kind: 'apply-fill', attemptId: f.attemptId, observationSequence: 1 }),
+  );
+  expect(applied.snapshot.state.resources?.balances.cash).toEqual(expectedCash);
+  canceledAt = applied.event.at;
+  const canceled = await lookup(applied.snapshot);
+  const final = await other.record(
+    f.accountId,
+    command(canceled.snapshot, {
+      kind: 'resource-final',
+      attemptId: f.attemptId,
+      closedAt: canceledAt,
+      observation: canceled.observation,
+    }),
+  );
+  const booked = await other.record(
+    f.accountId,
+    command(final.snapshot, { kind: 'apply-fill', attemptId: f.attemptId, observationSequence: 2 }),
+  );
+  const releaseCanceled = { ...release, reason: 'canceled' } as const;
+  await expect(other.record(f.accountId, command(booked.snapshot, releaseCanceled))).rejects.toThrow(
+    'ORDER_ATTEMPT_RESOURCE_RELEASE_BLOCKED',
+  );
+  const reconciled = await other.record(
+    f.accountId,
+    command(booked.snapshot, {
+      kind: 'resource-observe',
+      observation: {
+        scopeHash: before.context.scopeHash,
+        observedAt: booked.event.at,
+        cash: expectedCash,
+        holdings: [{ instrument, quantity: '2' }],
+      },
+    }),
+  );
+  const cleared = await other.record(f.accountId, command(reconciled.snapshot, releaseCanceled));
+  expect(cleared.snapshot.state.resources).toMatchObject({
+    reservation: null,
+    releases: [{ reason: 'canceled', cash: expectedRelease, quantity: '3' }],
+    balances: { cash: expectedCash, managed: [{ instrument, quantity: '2' }] },
+  });
+  expect(posts).toBe(1);
 });
