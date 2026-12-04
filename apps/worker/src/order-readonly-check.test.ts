@@ -1,0 +1,109 @@
+import { expect, it, vi } from 'vitest';
+import { createTossOrderMockSession } from '@hth/broker/testing';
+import { inspectReadonlyOrderInputs } from './order-readonly-check.js';
+
+const target = { market: 'KR', symbol: '005930' } as const;
+const timestamp = '2026-12-04T04:30:00.000Z';
+const time = () => Date.parse(timestamp);
+const regularMarket = { startTime: '2026-12-04T00:00:00Z', endTime: '2026-12-04T06:30:00Z' };
+const json = (result: unknown) => new Response(JSON.stringify({ result }), { status: 200 });
+
+function fixture(failFunds = false, count = 1) {
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    const parsed = new URL(url);
+    expect(parsed.origin).toBe('https://toss-writer.invalid');
+    if (parsed.pathname === '/oauth2/token')
+      return new Response(
+        JSON.stringify({ access_token: 'private-fixture-token', token_type: 'Bearer', expires_in: 3600 }),
+      );
+    expect(init.method).toBe('GET');
+    switch (parsed.pathname) {
+      case '/api/v1/accounts':
+        return json(Array.from({ length: count }, (_, i) => ({ accountSeq: 864200 + i, accountType: 'BROKERAGE' })));
+      case '/api/v1/buying-power':
+        return failFunds ? new Response('{}', { status: 403 }) : json({ currency: 'KRW', cashBuyingPower: '8123456' });
+      case '/api/v1/sellable-quantity':
+        return json({ sellableQuantity: '0' });
+      case '/api/v1/orders':
+        expect(parsed.searchParams.get('status')).toBe('OPEN');
+        return json({ orders: [], nextCursor: null, hasNext: false });
+      case '/api/v1/market-calendar/KR':
+        return json({
+          today: { date: '2026-12-04', integrated: { preMarket: null, regularMarket, afterMarket: null } },
+          previousBusinessDay: { date: '2026-12-03', integrated: null },
+          nextBusinessDay: { date: '2026-12-07', integrated: null },
+        });
+      case '/api/v1/prices':
+        return json([{ symbol: target.symbol, currency: 'KRW', lastPrice: '98123', timestamp }]);
+      case '/api/v1/stocks':
+        return json([
+          {
+            symbol: target.symbol,
+            name: 'fixture',
+            market: 'KOSPI',
+            status: 'ACTIVE',
+            currency: 'KRW',
+            koreanMarketDetail: { krxTradingSuspended: false, nxtSupported: false, nxtTradingSuspended: null },
+          },
+        ]);
+      default:
+        throw new Error('UNEXPECTED_FIXTURE_REQUEST');
+    }
+  });
+  return {
+    fetcher,
+    broker: createTossOrderMockSession({ clientId: 'fake', clientSecret: 'fake', fetch: fetcher }).readonly,
+  };
+}
+
+it('uses read-only market and account routes, reporting categories without private values', async () => {
+  const f = fixture();
+  const result = await inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time);
+  expect(result).toEqual({
+    rows: [
+      {
+        instrument: target,
+        currency: 'KRW',
+        quoteStatus: 'fresh',
+        buyingPower: 'positive',
+        sellableQuantity: 'zero',
+        openOrders: 'none-observed',
+        blockers: [],
+      },
+    ],
+    executionEnabled: false,
+    canResume: false,
+  });
+  expect(JSON.stringify(result)).not.toMatch(/864200|8123456|98123|private-fixture-token/);
+});
+
+it('reports unavailable account evidence separately from market evidence', async () => {
+  const f = fixture(true);
+  const result = await inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time);
+  expect(result.rows[0]).toMatchObject({
+    quoteStatus: 'fresh',
+    buyingPower: 'unverified',
+    sellableQuantity: 'unverified',
+    openOrders: 'unknown',
+    blockers: ['ACCOUNT_READ_FAILED', 'ACCOUNT_DATA_UNVERIFIED'],
+  });
+});
+
+it('never guesses which account to use', async () => {
+  const f = fixture(false, 2);
+  await expect(inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time)).rejects.toThrow(
+    'ACCOUNT_SELECTION_REQUIRED',
+  );
+  expect(f.fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/oauth2/token', '/api/v1/accounts']);
+});
+
+it('puts a stale quote in the blocker list even when the other reads pass', async () => {
+  const f = fixture();
+  const result = await inspectReadonlyOrderInputs(
+    f.broker,
+    [target],
+    new AbortController().signal,
+    () => time() + 30_001,
+  );
+  expect(result.rows[0]).toMatchObject({ quoteStatus: 'stale-or-invalid', blockers: ['QUOTE_STALE_OR_INVALID'] });
+});

@@ -11,6 +11,7 @@
     "dev:web": "corepack pnpm build:packages && corepack pnpm --filter @hth/web dev",
     "dev:api": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker build && corepack pnpm --filter @hth/api dev",
     "dev:worker": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker build && corepack pnpm --filter @hth/worker dev",
+    "order:readonly:check": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker order:readonly:check",
     "broker:check": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker broker:check",
     "broker:sync": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker broker:sync",
     "data:backfill": "corepack pnpm build:packages && corepack pnpm --filter @hth/worker data:backfill",

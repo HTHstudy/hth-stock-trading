@@ -10,6 +10,8 @@ import {
 import type { createOrderAttemptTestStore } from '@hth/database/testing';
 
 import { brokerInstrumentRestriction } from './broker-instrument-restriction.js';
+import type { ReadonlyBroker } from '@hth/broker';
+import type { InstrumentId as OrderInstrumentId } from '@hth/contracts';
 import type { createTossOrderMockSession } from '@hth/broker/testing';
 
 type Store = ReturnType<typeof createOrderAttemptTestStore>;
@@ -142,10 +144,7 @@ async function evaluatePreflight(
   if (!quote) blockers.push('QUOTE_MISSING');
   else {
     if (!sameInstrument(quote.instrument, original?.request.instrument ?? allowed)) blockers.push('QUOTE_MISMATCH');
-    const sourceAt = Date.parse(quote.timestamp);
-    const observedAt = Date.parse(quote.observedAt);
-    if (sourceAt > observedAt || observedAt > time || time - sourceAt > maxQuoteAgeMs)
-      blockers.push('QUOTE_STALE_OR_INVALID');
+    if (!orderQuoteIsFresh(quote, time, maxQuoteAgeMs)) blockers.push('QUOTE_STALE_OR_INVALID');
   }
 
   return {
@@ -154,6 +153,12 @@ async function evaluatePreflight(
     executionEnabled: false as const,
     canResume: false as const,
   };
+}
+
+export function orderQuoteIsFresh(quote: { timestamp: string; observedAt: string }, time: number, maxAgeMs: number) {
+  const sourceAt = Date.parse(quote.timestamp);
+  const observedAt = Date.parse(quote.observedAt);
+  return sourceAt <= observedAt && observedAt <= time && time - sourceAt <= maxAgeMs;
 }
 
 /** Fetches a single policy instrument through the existing read-only adapter in a mock session. */
@@ -170,7 +175,28 @@ export async function inspectMockBrokerMarketPreflight(
   if (!policy.success || !request.success || session.mode !== 'mock' || session.executionEnabled !== false)
     throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
 
-  const target = policy.data.instrument;
+  const market = await collectOrderMarketEvidence(
+    session.readonly,
+    policy.data.instrument,
+    policy.data.maxQuoteAgeMs,
+    now,
+  );
+  return evaluatePreflight(
+    store,
+    policy.data,
+    { ...request.data, quote: market.quote },
+    now,
+    market.blockersAt,
+    expected,
+  );
+}
+
+export async function collectOrderMarketEvidence(
+  broker: Pick<ReadonlyBroker, 'getMarketCalendar' | 'getQuotes' | 'getInstruments'>,
+  target: OrderInstrumentId,
+  maxAgeMs: number,
+  now: () => number,
+) {
   const startedAt = now();
   const date = marketTradingDate(startedAt, target.market);
   let day: z.infer<typeof historicalCalendarSchema>['day'] | undefined;
@@ -179,7 +205,7 @@ export async function inspectMockBrokerMarketPreflight(
   let unavailable = false;
   let restriction: ReturnType<typeof brokerInstrumentRestriction> = 'INSTRUMENT_UNVERIFIED';
   try {
-    const calendar = await session.readonly.getMarketCalendar(target.market, date);
+    const calendar = await broker.getMarketCalendar(target.market, date);
     calendarAt = now();
     const parsed = historicalCalendarSchema.shape.day.safeParse(calendar.today);
     if (
@@ -189,7 +215,7 @@ export async function inspectMockBrokerMarketPreflight(
       validMarketDay(parsed.data)
     )
       day = parsed.data;
-    const quotes = await session.readonly.getQuotes([target]);
+    const quotes = await broker.getQuotes([target]);
     const quoteAt = now();
     const candidate = quotes[0];
     const parsedQuote = quoteSchema.safeParse(
@@ -209,7 +235,7 @@ export async function inspectMockBrokerMarketPreflight(
       parsedQuote.success
     )
       quote = parsedQuote.data;
-    const instruments = await session.readonly.getInstruments([target]);
+    const instruments = await broker.getInstruments([target]);
     const metadata = instruments[0];
     if (
       instruments.length === 1 &&
@@ -221,19 +247,16 @@ export async function inspectMockBrokerMarketPreflight(
   } catch {
     unavailable = true;
   }
-  return evaluatePreflight(
-    store,
-    policy.data,
-    { ...request.data, quote },
-    now,
-    (time) => {
+  return {
+    quote,
+    blockersAt(time: number): Blocker[] {
       const blockers: Blocker[] = unavailable ? ['MARKET_DATA_UNAVAILABLE'] : [];
       if (restriction) blockers.push(restriction);
       if (
         !day ||
         calendarAt < startedAt ||
         time < calendarAt ||
-        time - startedAt > policy.data.maxQuoteAgeMs ||
+        time - startedAt > maxAgeMs ||
         marketTradingDate(time, target.market) !== date
       )
         return [...blockers, 'MARKET_SESSION_UNVERIFIED'];
@@ -244,6 +267,5 @@ export async function inspectMockBrokerMarketPreflight(
         blockers.push('QUOTE_OUTSIDE_REGULAR_SESSION');
       return blockers;
     },
-    expected,
-  );
+  };
 }

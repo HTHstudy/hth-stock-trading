@@ -43,6 +43,7 @@
   },
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=../../.env src/main.ts",
+    "order:readonly:check": "tsx --env-file-if-exists=../../.env src/order-readonly-check-run.ts",
     "broker:check": "tsx --env-file-if-exists=../../.env src/readonly.ts",
     "broker:sync": "tsx --env-file-if-exists=../../.env src/readonly.ts --save",
     "data:backfill": "tsx --env-file-if-exists=../../.env src/data-backfill.ts",
