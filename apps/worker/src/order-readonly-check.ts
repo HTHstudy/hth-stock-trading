@@ -7,7 +7,7 @@ import { collectOrderMarketEvidence, orderQuoteIsFresh } from './order-attempt-p
 
 type ReadonlyOrderBroker = Pick<
   ReadonlyBroker,
-  'listAccounts' | 'getBuyingPower' | 'getMarketCalendar' | 'getQuotes' | 'getInstruments'
+  'listAccounts' | 'getBuyingPower' | 'getHoldings' | 'getMarketCalendar' | 'getQuotes' | 'getInstruments'
 > &
   Pick<BrokerOrderLookup, 'getOrders'> &
   BrokerSellableQuantityLookup;
@@ -48,7 +48,7 @@ function availability(value: string) {
   return /[1-9]/.test(value) ? 'positive' : 'zero';
 }
 
-/** Reports broker-side observations, with no order or local ledger access. */
+/** Reports broker-side observations without granting authority over any holding. */
 export async function inspectReadonlyOrderInputs(
   broker: ReadonlyOrderBroker,
   targets: readonly InstrumentId[],
@@ -81,6 +81,7 @@ export async function inspectReadonlyOrderInputs(
     let sellableQuantity: ReturnType<typeof availability> = 'unverified';
     let fundsAmount: string | null = null;
     let sellableAmount: string | null = null;
+    let heldAmount: string | null = null;
     let openOrders: 'unknown' | 'none-observed' | 'present' = 'unknown';
     try {
       const funds = await read(() => broker.getBuyingPower(account, currency));
@@ -96,6 +97,20 @@ export async function inspectReadonlyOrderInputs(
       const orders = await read(() => broker.getOrders(account, { group: 'OPEN' }));
       if (orders.requestedGroup === 'OPEN' && !orders.hasNext && orders.nextCursor === null)
         openOrders = orders.orders.length > 0 ? 'present' : 'none-observed';
+      if (scenario?.side === 'SELL') {
+        const holdings = await read(() => broker.getHoldings(account));
+        const matches = holdings.filter(
+          ({ instrument }) => instrument.market === target.market && instrument.symbol === target.symbol,
+        );
+        const holding = matches[0];
+        if (matches.length === 0) heldAmount = '0';
+        else if (
+          matches.length === 1 &&
+          holding?.currency === currency &&
+          availability(holding.quantity) !== 'unverified'
+        )
+          heldAmount = holding.quantity;
+      }
     } catch {
       signal.throwIfAborted();
       accountBlockers.push('ACCOUNT_READ_FAILED');
@@ -134,6 +149,7 @@ export async function inspectReadonlyOrderInputs(
           : [];
     const sizingBlockers: string[] = [];
     let comparison: 'sufficient' | 'insufficient' | 'unverified' = 'unverified';
+    let holdingComparison: 'sufficient' | 'insufficient' | 'inconsistent' | 'unverified' = 'unverified';
     if (scenario) {
       if (new Money(scenario.quantity).mul(scenario.limitPrice).gt(scenario.maxOrderAmount))
         sizingBlockers.push('ORDER_LIMIT_EXCEEDED');
@@ -145,6 +161,17 @@ export async function inspectReadonlyOrderInputs(
       if (comparison === 'unverified') sizingBlockers.push('ORDER_RESOURCE_UNVERIFIED');
       else if (comparison === 'insufficient')
         sizingBlockers.push(scenario.side === 'BUY' ? 'BUYING_POWER_INSUFFICIENT' : 'SELLABLE_QUANTITY_INSUFFICIENT');
+      if (scenario.side === 'SELL') {
+        if (heldAmount !== null && sellableAmount !== null && !accountBlockers.includes('ACCOUNT_DATA_STALE')) {
+          const held = new Money(heldAmount);
+          if (held.lt(sellableAmount)) holdingComparison = 'inconsistent';
+          else holdingComparison = held.gte(scenario.quantity) ? 'sufficient' : 'insufficient';
+        }
+        if (holdingComparison === 'unverified') sizingBlockers.push('BROKER_HOLDINGS_UNVERIFIED');
+        else if (holdingComparison === 'inconsistent') sizingBlockers.push('BROKER_HOLDINGS_INCONSISTENT');
+        else if (holdingComparison === 'insufficient') sizingBlockers.push('BROKER_HOLDINGS_INSUFFICIENT');
+        sizingBlockers.push('STRATEGY_OWNERSHIP_UNVERIFIED');
+      }
     }
     rows.push({
       instrument: target,
@@ -153,7 +180,15 @@ export async function inspectReadonlyOrderInputs(
       buyingPower,
       sellableQuantity,
       openOrders,
-      ...(scenario ? { scenario: { ...scenario, resourceComparison: comparison } } : {}),
+      ...(scenario
+        ? {
+            scenario: {
+              ...scenario,
+              resourceComparison: comparison,
+              ...(scenario.side === 'SELL' ? { holdingComparison, strategyOwnership: 'unverified' as const } : {}),
+            },
+          }
+        : {}),
       blockers: [...marketBlockers, ...quoteBlockers, ...accountBlockers, ...sizingBlockers],
     });
   }

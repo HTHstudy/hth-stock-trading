@@ -8,7 +8,7 @@ const time = () => Date.parse(timestamp);
 const regularMarket = { startTime: '2026-12-04T00:00:00Z', endTime: '2026-12-04T06:30:00Z' };
 const json = (result: unknown) => new Response(JSON.stringify({ result }), { status: 200 });
 
-function fixture(failFunds = false, count = 1) {
+function fixture(failFunds = false, count = 1, sellableQuantity = '0', heldQuantities: string[] = []) {
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     const parsed = new URL(url);
     expect(parsed.origin).toBe('https://toss-writer.invalid');
@@ -23,7 +23,19 @@ function fixture(failFunds = false, count = 1) {
       case '/api/v1/buying-power':
         return failFunds ? new Response('{}', { status: 403 }) : json({ currency: 'KRW', cashBuyingPower: '8123456' });
       case '/api/v1/sellable-quantity':
-        return json({ sellableQuantity: '0' });
+        return json({ sellableQuantity });
+      case '/api/v1/holdings':
+        return json({
+          items: heldQuantities.map((quantity) => ({
+            symbol: target.symbol,
+            name: 'private-fixture-name',
+            marketCountry: 'KR',
+            currency: 'KRW',
+            quantity,
+            averagePurchasePrice: '71500',
+            lastPrice: '98123',
+          })),
+        });
       case '/api/v1/orders':
         expect(parsed.searchParams.get('status')).toBe('OPEN');
         return json({ orders: [], nextCursor: null, hasNext: false });
@@ -122,6 +134,7 @@ it('compares the full cash budget rather than reporting positive buying power as
     scenario: { resourceComparison: 'insufficient' },
     blockers: ['BUYING_POWER_INSUFFICIENT'],
   });
+  expect(f.fetcher.mock.calls.map(([url]) => new URL(url).pathname)).not.toContain('/api/v1/holdings');
 });
 
 it('rejects the sell by quantity and separately reports that the order exceeds the cap', async () => {
@@ -132,9 +145,36 @@ it('rejects the sell by quantity and separately reports that the order exceeds t
     maxOrderAmount: '69999',
   });
   expect(result.rows[0]).toMatchObject({
-    scenario: { resourceComparison: 'insufficient' },
-    blockers: ['ORDER_LIMIT_EXCEEDED', 'SELLABLE_QUANTITY_INSUFFICIENT'],
+    scenario: {
+      resourceComparison: 'insufficient',
+      holdingComparison: 'insufficient',
+      strategyOwnership: 'unverified',
+    },
+    blockers: [
+      'ORDER_LIMIT_EXCEEDED',
+      'SELLABLE_QUANTITY_INSUFFICIENT',
+      'BROKER_HOLDINGS_INSUFFICIENT',
+      'STRATEGY_OWNERSHIP_UNVERIFIED',
+    ],
   });
+});
+
+it.each([
+  { holdings: ['93'], status: 'sufficient', blockers: [] },
+  { holdings: [], status: 'inconsistent', blockers: ['BROKER_HOLDINGS_INCONSISTENT'] },
+  { holdings: ['93', '93'], status: 'unverified', blockers: ['BROKER_HOLDINGS_UNVERIFIED'] },
+])('keeps strategy ownership unverified for $status broker holdings', async ({ holdings, status, blockers }) => {
+  const f = fixture(false, 1, '81', holdings);
+  const result = await inspectReadonlyOrderInputs(f.broker, [target], new AbortController().signal, time, {
+    ...sample,
+    side: 'SELL',
+  });
+  expect(result.rows[0]).toMatchObject({
+    scenario: { resourceComparison: 'sufficient', holdingComparison: status, strategyOwnership: 'unverified' },
+    blockers: [...blockers, 'STRATEGY_OWNERSHIP_UNVERIFIED'],
+  });
+  expect(result).toMatchObject({ executionEnabled: false, canResume: false });
+  expect(JSON.stringify(result)).not.toMatch(/private-fixture-name|71500|"93"|"81"/);
 });
 
 it('rejects an invalid hypothetical quantity before querying the account', async () => {
