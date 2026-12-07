@@ -5,6 +5,7 @@ import { createTossReadonlyBroker } from '@hth/broker/toss';
 import { paperModeSchema } from '@hth/contracts';
 import { createDatabase } from '@hth/database';
 import { inspectReadonlyOrderInputs, parseReadonlyOrderScenario } from './order-readonly-check.js';
+import { reviewOrderOpening } from './order-opening-review.js';
 import { parseReadonlyConnectionConfig, parseReadonlySymbols } from './readonly-config.js';
 
 const service = 'order-readonly-check';
@@ -13,6 +14,7 @@ async function main() {
   const { values, tokens } = parseArgs({
     options: {
       check: { type: 'boolean' },
+      opening: { type: 'boolean' },
       symbols: { type: 'string' },
       side: { type: 'string' },
       quantity: { type: 'string' },
@@ -33,10 +35,10 @@ async function main() {
     new Set(names).size !== names.length ||
     ![2, 6].includes(tokens.length) ||
     !values.check ||
-    !values.symbols
+    (values.opening ? names.length !== 2 : !values.symbols)
   )
     throw new Error('INVALID_OPTIONS');
-  const targets = parseReadonlySymbols(values.symbols);
+  const targets = values.opening ? [] : parseReadonlySymbols(values.symbols);
   if (targets.length > 2 || new Set(targets.map(({ market }) => market)).size !== targets.length)
     throw new Error('INVALID_OPTIONS');
 
@@ -70,7 +72,9 @@ async function main() {
           clientSecret: config.TOSS_CLIENT_SECRET,
           signal,
         });
-        return await inspectReadonlyOrderInputs(broker, targets, signal, Date.now, scenario);
+        return values.opening
+          ? await reviewOrderOpening(broker, signal)
+          : await inspectReadonlyOrderInputs(broker, targets, signal, Date.now, scenario);
       } finally {
         lifetime.abort();
       }
