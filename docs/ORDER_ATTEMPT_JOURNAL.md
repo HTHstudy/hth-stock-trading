@@ -183,3 +183,15 @@ corepack pnpm order:readonly:check --check --symbols=US:AAPL --side=BUY --quanti
 `@hth/database/testing`의 주문 시도 저장소에서 `inspectSellOwnership`을 제공한다. 전용 테스트 DB에서 계좌 잠금 아래 전체 이력을 검증하고 재생한 뒤, 전략 ID·시장·종목·정수 주문 수량을 대조한다. 초기 전략 수량을 주입한 기존 테스트 이력은 재생 호환을 유지하며 검토에서는 `opening-unverified`로 처리한다.
 
 미확인 시도나 미기장 관측이 있으면 `unbooked-attempt`, 기장 후 최신 잔액과 보유 수량의 대사를 아직 마치지 않았으면 `unreconciled`다. 기장 완료 후 신선한 대사에서도 수동 보유분이나 다른 전략의 보유분은 합산하지 않는다. 결과에는 판정과 항상 false인 권한 값만 포함한다. 테스트 계좌의 `sufficient`는 해당 전략의 기장 수량이 질문한 수량 이상임을 뜻한다. 이 조회로 매도를 예약하거나 실계좌 소유권을 인증할 수 없다. 기존 계좌당 단일 시도 제한이 계속 적용된다.
+
+#### 실제 보유분의 초기 원장 후보 읽기 전용 점검
+
+```bash
+corepack pnpm order:readonly:check --check --opening
+```
+
+기존 토큰 관리자와 증권사 잠금으로 단일 종합매매 계좌만 조회한다. 전체 국내·미국 보유 목록, OPEN 주문 목록, 전체 보유 목록 순으로 조회한다. 양쪽 보유 수량이 같고 조회된 OPEN 주문이 없을 때만 `manual-holdings-observed`를 반환한다. 수집 기한은 30초다. 중복 종목·잘못된 통화나 수량·목록 변화·시계 역행은 통과하지 않는다.
+
+후보는 메모리에서만 만들며, 양수 보유 수량은 전량 수동 소유로 분류하고 미국 소수점 보유 수량을 보존한다. 전략 보유분은 비어 있다. CLI에는 판정과 권한 값만 출력한다. 계좌 식별자·종목·수량·평균가는 저장하거나 출력하지 않는다.
+
+토스증권 REST 1.2.32의 매수 가능 금액은 주문 가능 현금이고, 거래내역은 개별 거래 기록이다. 공개 명세에서 통화별 정산 현금 snapshot을 제공하는 별도 조회는 확인하지 못했다. 금융 원장을 열려면 통화별 정산 현금의 기준 시각과 출처를 먼저 확인해야 한다. OPEN 조회에 포함되지 않는 주문 유형과 연속 요청 사이의 변경 가능성이 있어, 두 목록의 일치만으로 전체 금융 대사나 원장 초기화가 완료되지는 않는다. `cashReconciled`, `openingRecorded`, `executionEnabled`, `canResume`는 false다. [토스증권 공식 REST 명세](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json)
