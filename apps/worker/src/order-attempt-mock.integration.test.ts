@@ -675,6 +675,12 @@ it
     'db-gap',
     'in-flight',
     'watched-ready',
+    'manual-open',
+    'manual-filled',
+    'cash-reduced',
+    'history-incomplete',
+    'history-error',
+    'manual-before-claim',
     'watched-stop',
     'watch-disconnect',
     'watch-probe-fault',
@@ -753,7 +759,53 @@ it
             : stockFixture.koreanMarketDetail;
         return json({ result: [{ ...stockFixture, koreanMarketDetail: detail }] });
       }
+      case '/api/v1/buying-power':
+        return json({
+          result: {
+            currency: 'KRW',
+            cashBuyingPower: scenario === 'cash-reduced' && instrumentReads === 1 ? '350999' : '351000',
+          },
+        });
       case '/api/v1/orders':
+        if (init.method === 'GET') {
+          const open = target.searchParams.get('status') === 'OPEN';
+          if (scenario === 'history-error' && !open) throw new Error('FIXTURE_HISTORY_UNAVAILABLE');
+          const manual = open
+            ? scenario === 'manual-open'
+            : scenario === 'manual-filled' || scenario === 'manual-before-claim';
+          const incomplete = !open && scenario === 'history-incomplete';
+          return json({
+            result: {
+              orders:
+                manual && (scenario === 'manual-before-claim' || instrumentReads === 1)
+                  ? [
+                      {
+                        orderId: 'manual',
+                        symbol: '000660',
+                        side: 'BUY',
+                        orderType: 'LIMIT',
+                        timeInForce: 'DAY',
+                        status: open ? 'PENDING' : 'FILLED',
+                        quantity: '1',
+                        currency: 'KRW',
+                        orderedAt: iso(start),
+                        execution: {
+                          filledQuantity: open ? '0' : '1',
+                          averageFilledPrice: null,
+                          filledAmount: null,
+                          commission: null,
+                          tax: null,
+                          filledAt: null,
+                          settlementDate: null,
+                        },
+                      },
+                    ]
+                  : [],
+              hasNext: incomplete,
+              nextCursor: incomplete ? 'next' : null,
+            },
+          });
+        }
         expect(init.method).toBe('POST');
         return post();
       default:
@@ -823,6 +875,33 @@ it
         })
       : dispatchOrderAttemptMockOnce(options);
   const result = await run();
+  const accountBlockers: Partial<Record<string, string>> = {
+    'manual-open': 'EXTERNAL_ORDER',
+    'manual-before-claim': 'EXTERNAL_ORDER',
+    'manual-filled': 'EXTERNAL_ORDER',
+    'cash-reduced': 'BUYING_POWER_INSUFFICIENT',
+    'history-incomplete': 'ACCOUNT_ACTIVITY_UNVERIFIED',
+    'history-error': 'ACCOUNT_ACTIVITY_UNVERIFIED',
+  };
+  const accountBlocker = accountBlockers[scenario];
+  if (accountBlocker) {
+    expect(post).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      preflightBlockers: [accountBlocker],
+      snapshot: { state: { paused: true, ownerId: null } },
+    });
+    expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
+    if (scenario === 'history-incomplete' || scenario === 'history-error' || scenario === 'manual-before-claim') {
+      expect(result.snapshot.state.attempts).toHaveLength(0);
+    } else {
+      expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe('not-sent');
+    }
+    expect((await other.read(f.accountId)).state.paused).toBe(true);
+    const calls = fetcher.mock.calls.length;
+    expect((await run()).mockWriterInvoked).toBe(false);
+    expect(fetcher).toHaveBeenCalledTimes(calls);
+    return;
+  }
   expect(calendarReads).toBe(2);
   expect(quoteReads).toBe(2);
   expect(instrumentReads).toBe(2);
@@ -843,6 +922,12 @@ it
       'nxt-halted': 'INSTRUMENT_RESTRICTED',
       'symbol-unverified': 'INSTRUMENT_UNVERIFIED',
       'local-stop': undefined,
+      'manual-before-claim': undefined,
+      'manual-open': undefined,
+      'manual-filled': undefined,
+      'cash-reduced': undefined,
+      'history-incomplete': undefined,
+      'history-error': undefined,
       'watched-stop': undefined,
       'watch-disconnect': undefined,
       'watch-probe-fault': undefined,
@@ -915,6 +1000,9 @@ it
       expect(target.origin).toBe('https://toss-writer.invalid');
       if (target.pathname === '/oauth2/token')
         return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+      if (target.pathname === '/api/v1/buying-power') return json({ result: { currency, cashBuyingPower: maximum } });
+      if (target.pathname === '/api/v1/orders' && init.method === 'GET')
+        return json({ result: { orders: [], hasNext: false, nextCursor: null } });
       if (target.pathname === '/api/v1/orders') {
         expect(init.method).toBe('POST');
         posts++;

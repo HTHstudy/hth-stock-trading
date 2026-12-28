@@ -1,3 +1,4 @@
+import { guardMockAccount } from './order-account-guard.js';
 import { BrokerError } from '@hth/broker';
 import { inspectMockBrokerMarketPreflight, mockOrderPreflightPolicySchema } from './order-attempt-preflight.js';
 import { z } from 'zod';
@@ -67,20 +68,31 @@ async function dispatchMockOnce(
   const policy = options.marketPreflight && mockOrderPreflightPolicySchema.safeParse(options.marketPreflight.policy);
   if (policy && (!policy.success || policy.data.accountId !== options.accountId.toLowerCase()))
     throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
-  const readMarket = async (expected: { version: number; stateHash: string; claimedAttemptId?: string }) =>
-    inspectMockBrokerMarketPreflight(
+  const checkPreflight = async (expected: { version: number; stateHash: string; claimedAttemptId?: string }) => {
+    if (!policy?.success) throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
+    const blocker = await guardMockAccount(
       options.store,
       options.session,
-      policy?.data,
+      options.accountId,
+      attempt.intentId,
+      policy.data.maxOrderAmount,
+      now,
+    );
+    if (blocker) return { allChecksPassed: false, blockers: [blocker] };
+    return inspectMockBrokerMarketPreflight(
+      options.store,
+      options.session,
+      policy.data,
       { intentId: attempt.intentId },
       now,
       expected,
     );
+  };
   if (options.marketPreflight) {
     const before = await options.store.read(options.accountId);
     // The store validates replay identity. A replay needs neither market reads nor an order submission.
     if (!before.journal.some((event) => event.operationId === claim.operationId)) {
-      const preflight = await readMarket({ version: claim.expectedVersion, stateHash: claim.expectedStateHash });
+      const preflight = await checkPreflight({ version: claim.expectedVersion, stateHash: claim.expectedStateHash });
       if (!preflight.allChecksPassed)
         return {
           mockWriterInvoked: false,
@@ -105,10 +117,10 @@ async function dispatchMockOnce(
     throw new Error('ORDER_ATTEMPT_INTENT_EXPIRED');
   if (current.context.source === 'mock-resource-v1')
     requireReconciledAttemptResources(current.state.resources, new Date(now()).toISOString());
-  let preflightBlockers: Awaited<ReturnType<typeof readMarket>>['blockers'] | undefined;
+  let preflightBlockers: Awaited<ReturnType<typeof checkPreflight>>['blockers'] | undefined;
   const beforeDispatch = options.marketPreflight
     ? async () => {
-        const final = await readMarket({
+        const final = await checkPreflight({
           version: recorded.snapshot.version,
           stateHash: recorded.snapshot.stateHash,
           claimedAttemptId: attempt.attemptId,
