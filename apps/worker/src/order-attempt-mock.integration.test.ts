@@ -8,7 +8,7 @@ import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
 import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce, dispatchStopWatchedMockOrderOnce } from './order-attempt-mock.js';
-import { openMockSale, reviewMockBuyForSale } from './order-buying-power-review.js';
+import { openMockSale, reviewMockBuyForSale, reviewMockRoundTrip } from './order-buying-power-review.js';
 import { openMockBuyingPowerAccount } from './order-account-guard.js';
 import { marketTradingDate } from '@hth/trading';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
@@ -1082,6 +1082,7 @@ async function checkBuyForSale(
       settlementDate: null,
     },
   };
+  const sales: (typeof order)[] = [];
   let held = '7',
     sellable = '7',
     otherOrder = false;
@@ -1126,13 +1127,15 @@ async function checkBuyForSale(
               orders:
                 target.searchParams.get('status') === 'OPEN'
                   ? []
-                  : [order, ...(otherOrder ? [{ ...order, orderId: 'manual' }] : [])],
+                  : [order, ...sales, ...(otherOrder ? [{ ...order, orderId: 'manual' }] : [])],
               hasNext: false,
               nextCursor: null,
             },
           });
         case '/api/v1/sellable-quantity':
           return json({ result: { sellableQuantity: sellable } });
+        case '/api/v1/orders/mock-sale':
+          return json({ result: sales[0] });
         case '/api/v1/orders/mock-guard-order':
           return json({ result: order });
         default:
@@ -1221,6 +1224,49 @@ async function checkBuyForSale(
   expect((await dispatchStopWatchedMockOrderOnce({ ...options, store: other })).mockWriterInvoked).toBe(false);
   expect(posts).toBe(blocked ? 0 : 1);
   expect(result.snapshot.state.attempts[0]?.fills?.appliedTotals.quantity).toBe('5');
+  const roundTrip = () => reviewMockRoundTrip(other, session, f.accountId);
+  expect(await roundTrip()).toMatchObject({ status: 'unverified', quantity: null });
+  if (blocked) return;
+  const stopped = await other.record(f.accountId, command(result.snapshot, { kind: 'pause' }));
+  const saleAttempt = stopped.snapshot.state.attempts[1]!;
+  sales.push({
+    ...order,
+    orderId: 'mock-sale',
+    side: 'SELL',
+    orderedAt: saleAttempt.claimedAt,
+    execution: { ...order.execution, filledAt: saleAttempt.claimedAt },
+  });
+  held = '2';
+  const final = await collectMockOrderRecoveryDetail(other, session, {
+    accountId: f.accountId,
+    attemptId: saleAttempt.attemptId,
+    operationId: randomUUID(),
+    expectedVersion: stopped.snapshot.version,
+    expectedStateHash: stopped.snapshot.stateHash,
+  });
+  if (final.event.data.kind !== 'recovery-detail' || final.event.data.evidence.outcome !== 'observed')
+    throw new Error('FIXTURE_DETAIL_MISSING');
+  const observedSale = await other.record(
+    f.accountId,
+    command(final.snapshot, {
+      kind: 'observe-fill',
+      attemptId: saleAttempt.attemptId,
+      observation: final.event.data.evidence.observation,
+    }),
+  );
+  expect(await roundTrip()).toMatchObject({ status: 'unverified', quantity: null });
+  const booked = await other.record(
+    f.accountId,
+    command(observedSale.snapshot, {
+      kind: 'apply-fill',
+      attemptId: saleAttempt.attemptId,
+      observationSequence: 1,
+    }),
+  );
+  expect(await roundTrip()).toEqual({ status: 'matched', quantity: '0', executionEnabled: false, canResume: false });
+  held = '1';
+  expect(await roundTrip()).toMatchObject({ status: 'unverified', quantity: null });
+  expect((await other.read(f.accountId)).stateHash).toBe(booked.snapshot.stateHash);
 }
 
 it.skipIf(!enabled)('계좌별 DB 정지 알림은 구독 중인 해당 전송에만 전달된다', async () => {

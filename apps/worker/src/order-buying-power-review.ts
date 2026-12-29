@@ -38,7 +38,17 @@ export async function openMockSale(
   });
 }
 
-export async function inspectSale(store: Store, session: Session, snapshot: Snapshot, activeIntentId?: string) {
+export async function reviewMockRoundTrip(store: Store, session: Session, accountId: string) {
+  return inspectSale(store, session, await store.read(accountId), undefined, true);
+}
+
+export async function inspectSale(
+  store: Store,
+  session: Session,
+  snapshot: Snapshot,
+  activeIntentId?: string,
+  completed = false,
+) {
   const report = (status: 'unverified' | 'matched', quantity: string | null = null) => ({
     status,
     quantity,
@@ -47,6 +57,8 @@ export async function inspectSale(store: Store, session: Session, snapshot: Snap
   });
   const { state, context } = snapshot;
   const attempt = state.attempts[0];
+  const sale = state.attempts[1];
+  const sold = sale?.fills?.observations.at(-1)?.observation;
   const opening = snapshot.journal.findLast(({ data }) => data.kind === 'open' && data.buyingPower)?.data;
   const evidence = opening?.kind === 'open' && opening.buyingPower;
   const fills = attempt?.fills;
@@ -56,11 +68,21 @@ export async function inspectSale(store: Store, session: Session, snapshot: Snap
     session.mode !== 'mock' ||
     session.executionEnabled !== false ||
     context.source !== 'mock-buying-power-v1' ||
-    (activeIntentId
-      ? state.paused ||
-        state.sale?.intentId !== activeIntentId ||
-        state.attempts.slice(1).some((item) => item.intentId !== activeIntentId || item.result !== null)
-      : !state.paused || state.sale !== undefined || state.attempts.length !== 1) ||
+    (completed
+      ? !state.paused ||
+        state.attempts.length !== 2 ||
+        !sale ||
+        state.sale?.intentId !== sale.intentId ||
+        sale.result?.outcome !== 'acknowledged' ||
+        !sale.fills ||
+        sale.fills.appliedCount !== sale.fills.observations.length ||
+        sold?.state !== 'filled' ||
+        sale.fills.appliedTotals.quantity !== attempt?.fills?.appliedTotals.quantity
+      : activeIntentId
+        ? state.paused ||
+          state.sale?.intentId !== activeIntentId ||
+          state.attempts.slice(1).some((item) => item.intentId !== activeIntentId || item.result !== null)
+        : !state.paused || state.sale !== undefined || state.attempts.length !== 1) ||
     !evidence ||
     !reservation ||
     attempt?.result?.outcome !== 'acknowledged' ||
@@ -82,28 +104,38 @@ export async function inspectSale(store: Store, session: Session, snapshot: Snap
     const open = await broker.getOrders(account, { group: 'OPEN' });
     const closed = await broker.getOrders(account, { group: 'CLOSED', from, limit: 100 });
     const recent = closed.orders.filter((order) => Date.parse(order.orderedAt) >= Date.parse(evidence.observedAt));
-    if (
-      open.orders.length ||
-      closed.hasNext ||
-      recent.length !== 1 ||
-      contentHash(toOrderObservation(recent[0]!, { scope: context.scopeHash, observedAt: observation.observedAt })) !==
-        contentHash(observation)
-    )
-      return report('unverified');
-    sellable = await broker.getSellableQuantity(account, observation.instrument);
+    const expected = completed && sold ? [observation, sold] : [observation];
+    if (open.orders.length || closed.hasNext || recent.length !== expected.length) return report('unverified');
+    for (const recorded of expected) {
+      const order = recent.find((item) => item.reference === recorded.orderReference);
+      if (
+        !order ||
+        contentHash(toOrderObservation(order, { scope: context.scopeHash, observedAt: recorded.observedAt })) !==
+          contentHash(recorded)
+      )
+        return report('unverified');
+    }
+    if (!completed) sellable = await broker.getSellableQuantity(account, observation.instrument);
     after = buildManualOpening(await broker.getHoldings(account));
   } catch {
     return report('unverified');
   }
   if (!before || !after || contentHash(before) !== contentHash(after)) return report('unverified');
-  const position = after.manual.find(
-    ({ instrument }) =>
-      instrument.market === observation.instrument.market && instrument.symbol === observation.instrument.symbol,
-  );
-  if (!position || new Decimal(sellable.quantity).lt(quantity) || new Decimal(sellable.quantity).gt(position.quantity))
-    return report('unverified');
-  // Reverse just the confirmed buy and compare the complete manual baseline, including other symbols.
-  position.quantity = new Decimal(position.quantity).minus(quantity).toFixed();
+  if (!completed) {
+    const position = after.manual.find(
+      ({ instrument }) =>
+        instrument.market === observation.instrument.market && instrument.symbol === observation.instrument.symbol,
+    );
+    if (
+      !sellable ||
+      !position ||
+      new Decimal(sellable.quantity).lt(quantity) ||
+      new Decimal(sellable.quantity).gt(position.quantity)
+    )
+      return report('unverified');
+    // Reverse just the confirmed buy and compare the complete manual baseline, including other symbols.
+    position.quantity = new Decimal(position.quantity).minus(quantity).toFixed();
+  }
   const manual = after.manual.filter((item) => item.quantity !== '0');
   if (contentHash({ ...after, manual }) !== evidence.holdingsHash) return report('unverified');
   const current = await store.read(context.accountId);
@@ -115,5 +147,5 @@ export async function inspectSale(store: Store, session: Session, snapshot: Snap
     current.stateHash !== snapshot.stateHash
   )
     return report('unverified');
-  return report('matched', quantity);
+  return report('matched', completed ? '0' : quantity);
 }
