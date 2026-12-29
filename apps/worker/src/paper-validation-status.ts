@@ -189,7 +189,8 @@ export function summarizePaperValidation(id: string, input: PaperValidationEvide
 
 export function createPaperValidationStatus(directory: string, now: () => number = Date.now) {
   const root = resolve(directory);
-  async function scan(onRejected?: (id: string) => Promise<void>) {
+  type Rejection = ReturnType<typeof auditPaperValidationRecord>['classification'] | 'unreadable-evidence';
+  async function scan(onRejected?: (id: string, classification: Rejection) => void) {
     const asOf = now();
     const runs: ReturnType<typeof summarizePaperValidation>[] = [];
     let rejectedCount = 0,
@@ -236,6 +237,7 @@ export function createPaperValidationStatus(directory: string, now: () => number
           break;
         }
         if (!z.uuid().safeParse(entry.name).success) continue;
+        let classification: Rejection = 'unreadable-evidence';
         try {
           const folder = join(root, entry.name);
           if (
@@ -252,14 +254,18 @@ export function createPaperValidationStatus(directory: string, now: () => number
           const diagnostics = await read(folder, 'diagnostics.json', 8 * 1048576).catch(() => ({ invalid: true }));
           if ((await realpath(folder)) !== join(canonical, entry.name) || (await realpath(root)) !== canonical)
             throw new Error('INVALID_EVIDENCE');
-          runs.push(
-            summarizePaperValidation(entry.name, { request, result, before, after, review, diagnostics }, asOf),
-          );
+          const input = { request, result, before, after, review, diagnostics };
+          try {
+            runs.push(summarizePaperValidation(entry.name, input, asOf));
+          } catch (error) {
+            if (onRejected) classification = auditPaperValidationRecord(entry.name, input, asOf).classification;
+            throw error;
+          }
         } catch {
           rejectedCount++;
           if (onRejected) {
             try {
-              await onRejected(entry.name);
+              onRejected(entry.name, classification);
             } catch {
               /* Unresolved records stay blocking. */
             }
@@ -296,8 +302,10 @@ export function createPaperValidationStatus(directory: string, now: () => number
       const closures = createPaperReservationClosures(dirname(dirname(root)), now);
       const before = await closures.audit(),
         rejectedIds: string[] = [];
-      const status = await scan(async (id) => {
+      const rejectionCounts: Partial<Record<Rejection, number>> = {};
+      const status = await scan((id, classification) => {
         rejectedIds.push(id);
+        rejectionCounts[classification] = (rejectionCounts[classification] ?? 0) + 1;
       });
       const after = await closures.audit();
       const stable = contentHash(before) === contentHash(after);
@@ -309,6 +317,7 @@ export function createPaperValidationStatus(directory: string, now: () => number
         availability: !stable || after.availability === 'unavailable' ? ('unavailable' as const) : status.availability,
         limited: status.limited || before.limited || after.limited,
         retiredCount,
+        rejectionCounts,
         unresolvedCount: unresolved.size + after.unknownCount,
       };
     },

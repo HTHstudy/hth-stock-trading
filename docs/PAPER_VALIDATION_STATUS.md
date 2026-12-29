@@ -4,17 +4,24 @@
 
 ```bash
 corepack pnpm paper:validation:status
+corepack pnpm paper:validation:status --reservations
 ```
 
 이 명령은 빌드를 자동 실행하지 않는다. 기존 공통 패키지 산출물이 있는 개발 환경에서 tsx로 실행하며 서버 `.env`를 자동 로드하지 않는다. 최초 설치는 별도 빌드가 필요하다. 승인된 Paper 실행이 기존 빌드를 고정해 기다리는 동안에는 그 산출물을 덮어쓰지 않는다. 이번 개발의 빌드·검사는 별도 worktree에서 수행한다.
 
 ## 입력과 출력 경계
 
-고정 `.local-data/paper-validation-runs`의 UUID 디렉터리만 읽는다. CLI 인자·사용자 파일 경로·계좌 ID를 받지 않는다. 웹 연결은 [별도 인증·설정 계약](PAPER_VALIDATION_WEB.md)을 따른다. 실행 요청/종료 기록과 `before.json`·`after.json`·`review.json`의 strict schema/hash 및 연결을 검사한다. root·디렉터리·파일 symlink와 비일반 파일을 거부하며 경로를 다시 확인한다. 조회로 디렉터리나 파일을 생성하지 않는다.
+고정 `.local-data/paper-validation-runs`의 UUID 디렉터리만 읽는다. 선택 인자는 --reservations 하나이며 사용자 파일 경로·계좌 ID를 받지 않는다. 웹 연결은 [별도 인증·설정 계약](PAPER_VALIDATION_WEB.md)을 따른다. 실행 요청/종료 기록과 `before.json`·`after.json`·`review.json`의 strict schema/hash 및 연결을 검사한다. root·디렉터리·파일 symlink와 비일반 파일을 거부하며 경로를 다시 확인한다. 조회로 디렉터리나 파일을 생성하지 않는다.
 
 최대 100개 경로 스캔·50개 결과·총 64MiB 읽기 예산이다. 요청/종료 파일은 각각 16KiB, checkpoint는 각각 32MiB, 대사는 1MiB 이하다. `limited`와 `rejectedCount`를 함께 표시한다. 누락·부분 파일·변조로 제외한 수는 실제 Paper 실행 실패 횟수가 아니다. UUID·디렉터리 순서·mtime을 최신 실행 순서로 해석하지 않는다.
 
 출력에는 계좌·전략·주문/체결 식별자, scope, lease token, DB URL, 파일 경로, PID, 원본 로그·감사 상세, 현금/보유분/원가 원본을 포함하지 않는다. 대사 검사도 허용한 고정 이름과 passed/failed/unverified만 제공한다. 로컬 실행 UUID는 해당 증거 묶음 식별자다. 자료가 없는 root는 not-recorded, 접근/형식이 잘못된 root는 unavailable로 구분한다.
+
+## 예약 차단 사유 조회
+
+--reservations는 감독기가 쓰는 checkReservations의 집계만 출력한다. rejectedCount는 과거 기록 제외 건수, retiredCount는 독립 증거와 처리 기록이 재검증된 건수, unresolvedCount는 아직 해결되지 않은 건수다. rejectionCounts는 과거 제외 사유별 집계여서 처리된 기록도 포함한다. 요청 누락 또는 JSON null은 request-missing-or-null, 파일 접근·형식 오류로 분류할 수 없으면 unreadable-evidence다. awaitingResultCount는 조회된 요청 중 종료 기록이 없는 수다.
+
+실행 UUID·경로·원장은 출력하지 않는다. 자료 접근 실패와 스캔 상한을 availability와 limited로 구분한다. 이 조회는 프로세스 생존이나 원장 재계산을 검사하지 않으며 예약 예외나 실행 권한을 만들지 않는다.
 
 ## 상태의 의미
 

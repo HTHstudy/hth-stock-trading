@@ -134,6 +134,12 @@ it('요청 없는 종료 기록을 분류해도 예약 검증 제외를 해제�
     runs: [],
     canResume: false,
   });
+  expect(await createPaperValidationStatus(root, () => now).checkReservations()).toMatchObject({
+    rejectedCount: 1,
+    unresolvedCount: 1,
+    retiredCount: 0,
+    rejectionCounts: { 'request-missing-or-null': 1 },
+  });
   expect(await readdir(folder)).toEqual(['result.json']);
   expect(await readFile(join(folder, 'result.json'), 'utf8')).toBe(original);
 });
@@ -322,6 +328,17 @@ it('CLI는 키/DB 없이 고정 루트만 조회하고 경로 옵션을 거부�
     executionEnabled: false,
     canResume: false,
   });
+  const audit = await execute(process.execPath, [...args, '--reservations'], { cwd: root, env, timeout: 10000 });
+  expect(JSON.parse(audit.stdout)).toMatchObject({
+    availability: 'not-recorded',
+    unresolvedCount: 0,
+    rejectionCounts: {},
+    processLivenessChecked: false,
+    ledgerReviewRecomputed: false,
+    executionEnabled: false,
+    canResume: false,
+  });
+  expect(audit.stdout).not.toContain(root);
   await expect(
     execute(process.execPath, [...args, '--path=/private'], { cwd: root, env, timeout: 10000 }),
   ).rejects.toMatchObject({ stderr: expect.stringContaining('CONFIGURATION_INVALID') });
