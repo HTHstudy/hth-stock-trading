@@ -8,7 +8,7 @@ import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
 import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce, dispatchStopWatchedMockOrderOnce } from './order-attempt-mock.js';
-import { reviewMockBuyForSale } from './order-buying-power-review.js';
+import { openMockSale, reviewMockBuyForSale } from './order-buying-power-review.js';
 import { openMockBuyingPowerAccount } from './order-account-guard.js';
 import { marketTradingDate } from '@hth/trading';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
@@ -719,6 +719,7 @@ it
     'in-flight',
     'watched-ready',
     'buying-power-ready',
+    'buying-power-sale-blocked',
     'buying-power-changed',
     'buying-power-resume',
     'manual-open',
@@ -1001,6 +1002,7 @@ it
   expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
   if (
     scenario === 'buying-power-ready' ||
+    scenario === 'buying-power-sale-blocked' ||
     scenario === 'ready' ||
     scenario === 'watched-ready' ||
     scenario === 'db-gap' ||
@@ -1023,6 +1025,7 @@ it
       'local-stop': undefined,
       'buying-power-changed': undefined,
       'buying-power-ready': undefined,
+      'buying-power-sale-blocked': undefined,
       'manual-before-claim': undefined,
       'manual-open': undefined,
       'manual-filled': undefined,
@@ -1039,14 +1042,23 @@ it
   const calls = fetcher.mock.calls.length;
   expect((await run()).mockWriterInvoked).toBe(false);
   expect(fetcher).toHaveBeenCalledTimes(calls);
-  if (scenario === 'buying-power-ready') await checkBuyForSale(f);
+  if (scenario === 'buying-power-ready' || scenario === 'buying-power-sale-blocked')
+    await checkBuyForSale(f, fetcher, scenario === 'buying-power-sale-blocked', () => {
+      now = Date.now();
+      regular.endTime = iso(Math.min(now + 10_000, midnight + 86_400_000));
+    });
   const clients = await otherDb.db.$client.query(
     "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'hth-order-stop-watch'",
   );
   expect(clients.rows).toEqual([]);
 });
 
-async function checkBuyForSale(f: Awaited<ReturnType<typeof fixture>>) {
+async function checkBuyForSale(
+  f: Awaited<ReturnType<typeof fixture>>,
+  market: (url: string, init: RequestInit) => Promise<Response>,
+  blocked: boolean,
+  refreshMarket: () => void,
+) {
   const paused = await other.record(f.accountId, command(await other.read(f.accountId), { kind: 'pause' }));
   const orderedAt = paused.snapshot.state.attempts[0]!.claimedAt;
   const order = {
@@ -1073,10 +1085,13 @@ async function checkBuyForSale(f: Awaited<ReturnType<typeof fixture>>) {
   let held = '7',
     sellable = '7',
     otherOrder = false;
-  const session = createTossOrderMockSession({
+  let posts = 0,
+    saleChecks = 0,
+    dispatching = false;
+  const broker = {
     clientId: 'fake',
     clientSecret: 'fake',
-    fetch: async (url) => {
+    fetch: async (url: string, init: RequestInit) => {
       const target = new URL(url);
       switch (target.pathname) {
         case '/oauth2/token':
@@ -1098,6 +1113,14 @@ async function checkBuyForSale(f: Awaited<ReturnType<typeof fixture>>) {
             },
           });
         case '/api/v1/orders':
+          if (init.method === 'POST') {
+            posts++;
+            const body = JSON.parse(String(init.body));
+            expect(body).toMatchObject({ side: 'SELL', quantity: '5' });
+            return json({ result: { orderId: 'mock-sale', clientOrderId: body.clientOrderId } });
+          }
+          if (dispatching && target.searchParams.get('status') === 'CLOSED' && ++saleChecks === 2 && blocked)
+            otherOrder = true;
           return json({
             result: {
               orders:
@@ -1113,10 +1136,11 @@ async function checkBuyForSale(f: Awaited<ReturnType<typeof fixture>>) {
         case '/api/v1/orders/mock-guard-order':
           return json({ result: order });
         default:
-          throw new Error('FIXTURE_ROUTE');
+          return market(url, init);
       }
     },
-  });
+  };
+  const session = createTossOrderMockSession(broker);
   const check = () => reviewMockBuyForSale(other, session, f.accountId);
   expect(await check()).toMatchObject({ status: 'unverified', quantity: null });
   const detail = await collectMockOrderRecoveryDetail(other, session, {
@@ -1155,6 +1179,48 @@ async function checkBuyForSale(f: Awaited<ReturnType<typeof fixture>>) {
   otherOrder = true;
   expect(await check()).toMatchObject({ status: 'unverified', quantity: null });
   expect((await other.read(f.accountId)).stateHash).toEqual(applied.snapshot.stateHash);
+  otherOrder = false;
+  const sale = {
+    ...f.intent,
+    intentId: randomUUID(),
+    signalId: randomUUID(),
+    request: {
+      ...f.intent.request,
+      side: 'SELL' as const,
+      clientOrderId: randomUUID(),
+    },
+  };
+  await store.record(f.accountId, command(applied.snapshot, { kind: 'intent', intent: sale }));
+  const ownerId = randomUUID();
+  const opened = await openMockSale(store, session, f.accountId, sale.intentId, ownerId);
+  const claim = command(opened.snapshot, {
+    kind: 'attempt',
+    intentId: sale.intentId,
+    intentHash: contentHash(sale),
+    attemptId: randomUUID(),
+    ownerId,
+    epoch: opened.snapshot.state.epoch,
+  });
+  const options = {
+    store,
+    broker,
+    accountId: f.accountId,
+    claim,
+    resultOperationId: randomUUID(),
+    marketPreflight: { policy: preflightInputs(f, Date.now()).policy },
+  };
+  refreshMarket();
+  dispatching = true;
+  const result = await dispatchStopWatchedMockOrderOnce(options);
+  expect(result, JSON.stringify('preflightBlockers' in result ? result.preflightBlockers : [])).toMatchObject({
+    mockWriterInvoked: true,
+  });
+  expect(posts).toBe(blocked ? 0 : 1);
+  expect(result.snapshot.state.attempts[1]?.result?.outcome).toBe(blocked ? 'not-sent' : 'acknowledged');
+  expect(result.snapshot.state.paused).toBe(blocked);
+  expect((await dispatchStopWatchedMockOrderOnce({ ...options, store: other })).mockWriterInvoked).toBe(false);
+  expect(posts).toBe(blocked ? 0 : 1);
+  expect(result.snapshot.state.attempts[0]?.fills?.appliedTotals.quantity).toBe('5');
 }
 
 it.skipIf(!enabled)('계좌별 DB 정지 알림은 구독 중인 해당 전송에만 전달된다', async () => {

@@ -105,15 +105,18 @@ async function evaluatePreflight(
 
   if (state.paused) blockers.push('STOPPED');
   if (!state.ownerId || !state.leaseUntil || Date.parse(state.leaseUntil) <= time) blockers.push('LEASE_INACTIVE');
-  const attempts = state.attempts.filter(
-    (attempt) =>
-      !expected ||
-      version !== expected.version ||
-      stateHash !== expected.stateHash ||
-      attempt.attemptId !== expected.claimedAttemptId ||
-      attempt.intentId !== intentId ||
-      attempt.result !== null,
-  );
+  const sale = state.sale?.intentId === intentId ? state.sale : undefined;
+  const attempts = state.attempts
+    .filter((attempt) => attempt.attemptId !== sale?.buyAttemptId)
+    .filter(
+      (attempt) =>
+        !expected ||
+        version !== expected.version ||
+        stateHash !== expected.stateHash ||
+        attempt.attemptId !== expected.claimedAttemptId ||
+        attempt.intentId !== intentId ||
+        attempt.result !== null,
+    );
   if (attempts.some((attempt) => !orderAttemptAcknowledgedReference(attempt) && attempt.result?.outcome !== 'not-sent'))
     blockers.push('UNCONFIRMED_ATTEMPT');
   else if (attempts.length) blockers.push('ATTEMPT_ALREADY_USED');
@@ -125,7 +128,7 @@ async function evaluatePreflight(
     blockers.push('ACCOUNT_UNRECONCILED');
   }
   const reservation = state.resources?.reservation ?? state.buyingPowerReservation;
-  if (!reservation || reservation.intentId !== intentId) blockers.push('RESERVATION_MISSING');
+  if (!sale && (!reservation || reservation.intentId !== intentId)) blockers.push('RESERVATION_MISSING');
 
   const original = state.intents.find(({ intent }) => intent.intentId === intentId)?.intent;
   const sameInstrument = (a: typeof allowed, b: typeof allowed) => a.market === b.market && a.symbol === b.symbol;

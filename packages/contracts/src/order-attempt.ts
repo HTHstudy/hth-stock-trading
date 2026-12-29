@@ -136,6 +136,7 @@ export const orderAttemptEventDataSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('open'),
     ownerId: uuid,
+    sale: z.strictObject({ buyAttemptId: uuid, intentId: uuid, observedAt: instant }).optional(),
     buyingPower: z
       .strictObject({
         observedAt: instant,

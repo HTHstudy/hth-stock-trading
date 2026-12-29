@@ -1,3 +1,4 @@
+import { inspectSale } from './order-buying-power-review.js';
 import { randomUUID } from 'node:crypto';
 import { contentHash } from '@hth/database';
 import { buildManualOpening } from './order-opening-review.js';
@@ -67,7 +68,12 @@ export async function guardMockAccount(
   if (snapshot.state.paused) return 'STOPPED' as const;
   let blocker: AccountBlocker | undefined;
   try {
-    blocker = await inspectActivity(session.readonly, snapshot, intentId, maxOrderAmount, now);
+    if (snapshot.state.sale?.intentId === intentId) {
+      const review = await inspectSale(store, session, snapshot, intentId);
+      if (review.status !== 'matched') blocker = 'ACCOUNT_ACTIVITY_UNVERIFIED';
+    } else {
+      blocker = await inspectActivity(session.readonly, snapshot, intentId, maxOrderAmount, now);
+    }
   } catch {
     blocker = 'ACCOUNT_ACTIVITY_UNVERIFIED';
   }

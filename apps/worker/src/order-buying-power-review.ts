@@ -11,16 +11,43 @@ const account = { reference: '42', type: 'BROKERAGE' } as const;
 
 /** Read-only review for a single fully booked mock buy. No sell intent or reservation is created. */
 export async function reviewMockBuyForSale(store: Store, session: Session, accountId: string) {
+  return inspectSale(store, session, await store.read(accountId));
+}
+
+type Snapshot = Awaited<ReturnType<Store['read']>>;
+export async function openMockSale(
+  store: Store,
+  session: Session,
+  accountId: string,
+  intentId: string,
+  ownerId: string,
+) {
+  const snapshot = await store.read(accountId);
+  const observedAt = new Date().toISOString();
+  const review = await inspectSale(store, session, snapshot);
+  if (review.status !== 'matched') throw new Error('ORDER_ATTEMPT_REVIEW_REQUIRED');
+  return store.record(accountId, {
+    operationId: crypto.randomUUID(),
+    expectedVersion: snapshot.version,
+    expectedStateHash: snapshot.stateHash,
+    data: {
+      kind: 'open',
+      ownerId,
+      sale: { buyAttemptId: snapshot.state.attempts[0]!.attemptId, intentId, observedAt },
+    },
+  });
+}
+
+export async function inspectSale(store: Store, session: Session, snapshot: Snapshot, activeIntentId?: string) {
   const report = (status: 'unverified' | 'matched', quantity: string | null = null) => ({
     status,
     quantity,
     executionEnabled: false as const,
     canResume: false as const,
   });
-  const snapshot = await store.read(accountId);
   const { state, context } = snapshot;
   const attempt = state.attempts[0];
-  const opening = snapshot.journal.findLast(({ data }) => data.kind === 'open')?.data;
+  const opening = snapshot.journal.findLast(({ data }) => data.kind === 'open' && data.buyingPower)?.data;
   const evidence = opening?.kind === 'open' && opening.buyingPower;
   const fills = attempt?.fills;
   const observation = fills?.observations.at(-1)?.observation;
@@ -29,7 +56,11 @@ export async function reviewMockBuyForSale(store: Store, session: Session, accou
     session.mode !== 'mock' ||
     session.executionEnabled !== false ||
     context.source !== 'mock-buying-power-v1' ||
-    !state.paused ||
+    (activeIntentId
+      ? state.paused ||
+        state.sale?.intentId !== activeIntentId ||
+        state.attempts.slice(1).some((item) => item.intentId !== activeIntentId || item.result !== null)
+      : !state.paused || state.sale !== undefined || state.attempts.length !== 1) ||
     !evidence ||
     !reservation ||
     attempt?.result?.outcome !== 'acknowledged' ||
@@ -75,7 +106,7 @@ export async function reviewMockBuyForSale(store: Store, session: Session, accou
   position.quantity = new Decimal(position.quantity).minus(quantity).toFixed();
   const manual = after.manual.filter((item) => item.quantity !== '0');
   if (contentHash({ ...after, manual }) !== evidence.holdingsHash) return report('unverified');
-  const current = await store.read(accountId);
+  const current = await store.read(context.accountId);
   const end = Date.now();
   if (
     end < started ||
