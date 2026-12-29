@@ -1,4 +1,4 @@
-import { inspectSale } from './order-buying-power-review.js';
+import { inspectSale, matchesBookedOrders } from './order-buying-power-review.js';
 import { randomUUID } from 'node:crypto';
 import { contentHash } from '@hth/database';
 import { buildManualOpening } from './order-opening-review.js';
@@ -20,7 +20,9 @@ async function inspectActivity(
   maxOrderAmount: string,
   now: () => number,
 ): Promise<AccountBlocker | undefined> {
-  const opened = snapshot.journal.findLast(({ data }) => data.kind === 'open');
+  const opened = snapshot.state.previousRound
+    ? snapshot.journal.find(({ data }) => data.kind === 'open' && data.buyingPower)
+    : snapshot.journal.findLast(({ data }) => data.kind === 'open');
   const request = snapshot.state.intents.find(({ intent }) => intent.intentId === intentId)?.intent.request;
   const reservation = snapshot.state.resources?.reservation ?? snapshot.state.buyingPowerReservation;
   const start = now();
@@ -50,7 +52,8 @@ async function inspectActivity(
     closed.orders.some((o) => Date.parse(o.orderedAt) > end)
   )
     return 'ACCOUNT_ACTIVITY_UNVERIFIED';
-  if (closed.orders.some((o) => Date.parse(o.orderedAt) >= openedAt)) return 'EXTERNAL_ORDER';
+  const recent = closed.orders.filter((o) => Date.parse(o.orderedAt) >= openedAt);
+  if (!matchesBookedOrders(snapshot, recent, snapshot.state.previousRound ? 2 : 0)) return 'EXTERNAL_ORDER';
   if (cash && new Decimal(reservation.cashRemaining).gt(Decimal.min(maxOrderAmount, cash.amount)))
     return 'BUYING_POWER_INSUFFICIENT';
 }
@@ -101,7 +104,7 @@ export async function openMockBuyingPowerAccount(store: Store, session: Session,
     session.executionEnabled !== false ||
     snapshot.context.source !== 'mock-buying-power-v1' ||
     !snapshot.state.paused ||
-    snapshot.state.attempts.length ||
+    snapshot.state.attempts.length !== (snapshot.state.previousRound ? 2 : 0) ||
     !reservation ||
     !intent
   )

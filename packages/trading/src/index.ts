@@ -6,6 +6,7 @@ export type { StrategyDataInput, MarketDataInput } from './market-data/readiness
 export type { CandleAssessment, DataBlocker } from './market-data/policy.js';
 
 export type { Strategy, StrategyContext, StrategySignal } from './strategy/types.js';
+export { firstRoundLoss } from './execution/order-attempt.js';
 export { movingAverageCross } from './strategy/moving-average.js';
 export { runBacktest } from './backtest/engine.js';
 export type { BacktestReport, BacktestSignal, BacktestFill, EquityPoint, ClosedTrade } from './backtest/engine.js';

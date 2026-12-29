@@ -18,6 +18,12 @@ import {
 import type { AttemptResources } from './order-attempt-resources.js';
 export interface OrderAttemptState {
   resources?: AttemptResources;
+  previousRound?: {
+    reservation: NonNullable<OrderAttemptState['buyingPowerReservation']>;
+    sale: NonNullable<OrderAttemptState['sale']>;
+    realizedLoss: string;
+  };
+  openingHoldingsHash?: string;
   sale?: { buyAttemptId: string; intentId: string };
   buyingPowerReservation?: { intentId: string; cashRemaining: string };
   paused: boolean;
@@ -46,6 +52,72 @@ export function orderAttemptAcknowledgedReference(attempt: OrderAttemptState['at
 export function initialOrderAttemptState(): OrderAttemptState {
   return { paused: true, epoch: 0, ownerId: null, leaseUntil: null, intents: [], attempts: [] };
 }
+const Money = Decimal.clone({ precision: 100 });
+
+export function firstRoundLoss(state: OrderAttemptState) {
+  const cost = state.attempts[0]?.fills?.appliedTotals;
+  const proceeds = state.attempts[1]?.fills?.appliedTotals;
+  if (!cost || !proceeds) return refuse('REVIEW_REQUIRED');
+  return Money.max(
+    0,
+    new Money(cost.amount)
+      .plus(cost.commission)
+      .plus(cost.tax)
+      .minus(proceeds.amount)
+      .plus(proceeds.commission)
+      .plus(proceeds.tax),
+  );
+}
+
+function closeFirstRound(
+  state: OrderAttemptState,
+  context: OrderAttemptContext,
+  data: Extract<OrderAttemptEventData, { kind: 'resource-reserve' }>,
+  now: number,
+) {
+  const [buy, sell] = state.attempts;
+  const previous = data.previous;
+  const reservation = state.buyingPowerReservation;
+  const sale = state.sale;
+  const observed = Date.parse(previous?.observedAt ?? '');
+  const first = state.intents.find((item) => item.intent.intentId === buy?.intentId)?.intent;
+  const next = state.intents.find((item) => item.intent.intentId === data.intentId)?.intent;
+  if (
+    !context.repeat ||
+    !previous ||
+    state.previousRound ||
+    !state.paused ||
+    state.attempts.length !== 2 ||
+    !buy ||
+    !sell ||
+    !sale ||
+    !reservation ||
+    !first ||
+    !next ||
+    !state.openingHoldingsHash ||
+    previous.tradingDate !== context.repeat.tradingDate ||
+    previous.saleAttemptId !== sell.attemptId ||
+    sale.buyAttemptId !== buy.attemptId ||
+    sale.intentId !== sell.intentId ||
+    sell.result?.outcome !== 'acknowledged' ||
+    sell.result.reference === orderAttemptAcknowledgedReference(buy) ||
+    !sell.fills ||
+    sell.fills.appliedCount !== sell.fills.observations.length ||
+    sell.fills.observations.at(-1)?.observation.state !== 'filled' ||
+    sell.fills.appliedTotals.quantity !== first.request.quantity ||
+    !(observed <= now && now - observed <= 30_000) ||
+    first.strategyId !== next.strategyId ||
+    first.strategyRevision !== next.strategyRevision ||
+    first.request.instrument.market !== next.request.instrument.market ||
+    first.request.instrument.symbol !== next.request.instrument.symbol
+  )
+    return refuse('REVIEW_REQUIRED');
+  const loss = firstRoundLoss(state);
+  if (loss.gte(context.repeat.maxDailyLoss)) return refuse('REVIEW_REQUIRED');
+  state.previousRound = { reservation, sale, realizedLoss: loss.toFixed() };
+  delete state.sale;
+}
+
 function refuse(code: string): never {
   throw new Error(`ORDER_ATTEMPT_${code}`);
 }
@@ -59,12 +131,13 @@ export function evolveOrderAttempt(
 ): OrderAttemptState {
   const state = structuredClone(previous),
     now = Date.parse(at);
+  const roundStart = state.previousRound ? 2 : 0;
   const active = () => !state.paused && state.ownerId !== null && Date.parse(state.leaseUntil ?? '') > now;
   switch (data.kind) {
     case 'open':
       if (active()) refuse('LEASE_BUSY');
       if (data.sale) {
-        const buy = state.attempts[0];
+        const buy = state.attempts[roundStart];
         const fills = buy?.fills;
         const original = state.intents.find((item) => item.intent.intentId === buy?.intentId)?.intent;
         const sale = state.intents.find((item) => item.intent.intentId === data.sale?.intentId)?.intent;
@@ -75,7 +148,7 @@ export function evolveOrderAttempt(
           data.buyingPower ||
           !state.paused ||
           state.sale ||
-          state.attempts.length !== 1 ||
+          state.attempts.length !== roundStart + 1 ||
           buy?.attemptId !== data.sale.buyAttemptId ||
           buy.result?.outcome !== 'acknowledged' ||
           !budget ||
@@ -108,7 +181,7 @@ export function evolveOrderAttempt(
         const intent = state.intents.find((item) => item.intent.intentId === reservation?.intentId)?.intent;
         if (
           !state.paused ||
-          state.attempts.length ||
+          state.attempts.length !== roundStart ||
           !reservation ||
           !evidence ||
           !intent ||
@@ -117,6 +190,11 @@ export function evolveOrderAttempt(
           new Decimal(evidence.amount).lt(reservation.cashRemaining)
         )
           refuse('RESOURCE_UNAVAILABLE');
+        if (context.repeat) {
+          if (state.openingHoldingsHash && evidence!.holdingsHash !== state.openingHoldingsHash)
+            refuse('RESOURCE_UNAVAILABLE');
+          state.openingHoldingsHash = evidence!.holdingsHash;
+        }
       } else if (data.buyingPower) refuse('RESOURCE_INVALID');
       state.epoch++;
       state.paused = false;
@@ -167,8 +245,8 @@ export function evolveOrderAttempt(
       const linkedSale =
         context?.source === 'mock-buying-power-v1' &&
         state.sale?.intentId === data.intentId &&
-        state.attempts.length === 1 &&
-        state.attempts[0]?.attemptId === state.sale.buyAttemptId;
+        state.attempts.length === roundStart + 1 &&
+        state.attempts[roundStart]?.attemptId === state.sale.buyAttemptId;
       if (
         context?.source === 'mock-buying-power-v1' &&
         !linkedSale &&
@@ -176,7 +254,7 @@ export function evolveOrderAttempt(
       )
         refuse('RESOURCE_UNAVAILABLE');
       // No unresolved/accepted predecessor is bypassed by inventing another client key.
-      if (state.attempts.length && !linkedSale) refuse('REVIEW_REQUIRED');
+      if (state.attempts.length !== roundStart && !linkedSale) refuse('REVIEW_REQUIRED');
       state.attempts.push({
         intentId: data.intentId,
         attemptId: data.attemptId,
@@ -262,11 +340,12 @@ export function evolveOrderAttempt(
       break;
     case 'resource-reserve': {
       const original = state.intents.find(({ intent }) => intent.intentId === data.intentId);
+      if (data.previous && context?.source !== 'mock-buying-power-v1') return refuse('RESOURCE_INVALID');
       if (context?.source === 'mock-buying-power-v1') {
+        if (data.previous) closeFirstRound(state, context, data, now);
         if (
           !state.paused ||
-          state.buyingPowerReservation ||
-          state.attempts.length ||
+          (!data.previous && (state.buyingPowerReservation || state.attempts.length)) ||
           !original ||
           original.intent.request.side !== 'BUY' ||
           !data.cashBudget ||

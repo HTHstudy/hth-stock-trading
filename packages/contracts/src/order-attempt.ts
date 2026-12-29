@@ -25,16 +25,19 @@ export const durableOrderRequestSchema = z
       ? /^[A-Z0-9]{6}$/.test(v.instrument.symbol) && fraction.length === 0
       : fraction.length <= (whole === '0' ? 4 : 2);
   });
-export const orderAttemptContextSchema = z.strictObject({
-  source: z.enum(['mock-wire-v1', 'mock-resource-v1', 'mock-buying-power-v1']),
-  accountId: uuid,
-  brokerId: z.literal('toss'),
-  scopeHash: orderAttemptHashSchema,
-  recoveryPublicKey: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-});
+export const orderAttemptContextSchema = z
+  .strictObject({
+    source: z.enum(['mock-wire-v1', 'mock-resource-v1', 'mock-buying-power-v1']),
+    accountId: uuid,
+    brokerId: z.literal('toss'),
+    scopeHash: orderAttemptHashSchema,
+    repeat: z.strictObject({ tradingDate: z.iso.date(), maxDailyLoss: decimal }).optional(),
+    recoveryPublicKey: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+  })
+  .refine((value) => !value.repeat || value.source === 'mock-buying-power-v1');
 export const durableOrderIntentSchema = z.strictObject({
   intentId: uuid,
   signalId: uuid,
@@ -169,7 +172,12 @@ export const orderAttemptEventDataSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('resource-opening'), opening: accountOpening }),
   z.strictObject({ kind: z.literal('resource-observe'), observation: accountObservation }),
-  z.strictObject({ kind: z.literal('resource-reserve'), intentId: uuid, cashBudget: cash.nullable() }),
+  z.strictObject({
+    kind: z.literal('resource-reserve'),
+    intentId: uuid,
+    cashBudget: cash.nullable(),
+    previous: z.strictObject({ saleAttemptId: uuid, observedAt: instant, tradingDate: z.iso.date() }).optional(),
+  }),
   z.strictObject({
     kind: z.literal('resource-final'),
     attemptId: uuid,

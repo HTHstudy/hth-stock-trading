@@ -5,9 +5,15 @@ import type { createOrderAttemptTestStore } from '@hth/database/testing';
 import { createTossOrderMockSession } from '@hth/broker/testing';
 import { durableOrderIntentSchema } from '@hth/contracts';
 import type { OrderAttemptEventData } from '@hth/contracts';
+import { firstRoundLoss } from '@hth/trading';
 import type { StrategyDataInput } from '@hth/trading';
 import { openMockBuyingPowerAccount } from './order-account-guard.js';
-import { openMockSale, reviewMockBuyForSale, reviewMockRoundTrip } from './order-buying-power-review.js';
+import {
+  matchesBookedOrders,
+  openMockSale,
+  reviewMockBuyForSale,
+  reviewMockRoundTrip,
+} from './order-buying-power-review.js';
 import { dispatchStopWatchedMockOrderOnce } from './order-attempt-mock.js';
 import { mockOrderPreflightPolicySchema, orderQuoteIsFresh } from './order-attempt-preflight.js';
 import { toOrderObservation } from './order-observation.js';
@@ -76,8 +82,15 @@ async function pollFill(store: Store, session: Session, snapshot: Snapshot) {
     item.result?.outcome === 'acknowledged' ? item.result.reference : null,
   );
   const recent = [...open.orders, ...closed.orders.filter((item) => Date.parse(item.orderedAt) >= start)];
+  const reference = attempt.result.reference;
   const changed =
     closed.hasNext ||
+    (snapshot.state.previousRound &&
+      !matchesBookedOrders(
+        snapshot,
+        recent.filter((item) => item.reference !== reference),
+        snapshot.state.attempts.length - 1,
+      )) ||
     recent.length !== known.length ||
     known.some((id) => recent.filter((order) => order.reference === id).length !== 1);
   const observation = detail.event.data.evidence.observation;
@@ -108,7 +121,14 @@ async function pollFill(store: Store, session: Session, snapshot: Snapshot) {
   return observation.state === 'filled' ? 'filled' : 'waiting';
 }
 
-async function submit(options: Options, snapshot: Snapshot, session: Session, signalId: string, owned: string) {
+async function submit(
+  options: Options,
+  snapshot: Snapshot,
+  session: Session,
+  signalId: string,
+  owned: string,
+  previous?: Extract<OrderAttemptEventData, { kind: 'resource-reserve' }>['previous'],
+) {
   const { store, policy, broker } = options;
   const { accountId, instrument, currency, strategyId, strategyRevision, feeBuffer, ...limits } = policy;
   const [quote] = await session.readonly.getQuotes([instrument]);
@@ -156,7 +176,12 @@ async function submit(options: Options, snapshot: Snapshot, session: Session, si
   if (size)
     await store.record(
       accountId,
-      command(recorded.snapshot, { kind: 'resource-reserve', intentId: intent.intentId, cashBudget: size.cashBudget }),
+      command(recorded.snapshot, {
+        kind: 'resource-reserve',
+        intentId: intent.intentId,
+        cashBudget: size.cashBudget,
+        ...(previous ? { previous } : {}),
+      }),
     );
   const opened = buy
     ? await openMockBuyingPowerAccount(store, session, accountId, ownerId)
@@ -202,17 +227,31 @@ export async function runMockStrategyRoundTrip(options: Options) {
       return 'blocked';
     let snapshot = await store.read(accountId);
     if (!snapshot.state.paused) return 'blocked';
+    const repeat = initial.context.repeat;
+    if (repeat && frame.calendar?.today.tradingDate !== repeat.tradingDate) return 'blocked';
+    let previous: Extract<OrderAttemptEventData, { kind: 'resource-reserve' }>['previous'];
     let owned = '0';
     if (snapshot.state.attempts.length) {
       const phase = await pollFill(store, session, snapshot);
       if (phase === 'blocked') return phase;
       if (phase === 'waiting') continue;
-      if (snapshot.state.sale)
-        return (await reviewMockRoundTrip(store, session, accountId)).status === 'matched' ? 'completed' : 'blocked';
-      const review = await reviewMockBuyForSale(store, session, accountId);
-      if (!review.quantity) return 'blocked';
       snapshot = await store.read(accountId);
-      owned = review.quantity;
+      if (snapshot.state.sale) {
+        const observedAt = new Date().toISOString();
+        const review = await reviewMockRoundTrip(store, session, accountId);
+        if (review.status !== 'matched') return 'blocked';
+        if (!repeat || snapshot.state.previousRound) return 'completed';
+        if (firstRoundLoss(snapshot.state).gte(repeat.maxDailyLoss)) return 'loss-limit';
+        previous = {
+          saleAttemptId: snapshot.state.attempts.at(-1)!.attemptId,
+          observedAt,
+          tradingDate: repeat.tradingDate,
+        };
+      } else {
+        const review = await reviewMockBuyForSale(store, session, accountId);
+        if (!review.quantity) return 'blocked';
+        owned = review.quantity;
+      }
     }
     const signal = mockStrategySignal(frame, owned);
     if (signal.action === 'BLOCKED' || Date.parse(signal.bar) < lastBar) return 'blocked';
@@ -225,6 +264,7 @@ export async function runMockStrategyRoundTrip(options: Options) {
       session,
       mockSignalId(accountId, policy.strategyId, signal.bar),
       owned,
+      previous,
     );
     if (result !== 'waiting') return result;
   }

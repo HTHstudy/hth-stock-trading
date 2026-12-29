@@ -107,6 +107,7 @@ async function evaluatePreflight(
   if (!state.ownerId || !state.leaseUntil || Date.parse(state.leaseUntil) <= time) blockers.push('LEASE_INACTIVE');
   const sale = state.sale?.intentId === intentId ? state.sale : undefined;
   const attempts = state.attempts
+    .slice(state.previousRound ? 2 : 0)
     .filter((attempt) => attempt.attemptId !== sale?.buyAttemptId)
     .filter(
       (attempt) =>

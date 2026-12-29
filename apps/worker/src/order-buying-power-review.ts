@@ -1,3 +1,4 @@
+import type { BrokerOrder } from '@hth/broker';
 import { Decimal } from 'decimal.js';
 import { contentHash } from '@hth/database';
 import type { createOrderAttemptTestStore } from '@hth/database/testing';
@@ -33,13 +34,28 @@ export async function openMockSale(
     data: {
       kind: 'open',
       ownerId,
-      sale: { buyAttemptId: snapshot.state.attempts[0]!.attemptId, intentId, observedAt },
+      sale: { buyAttemptId: snapshot.state.attempts.at(-1)!.attemptId, intentId, observedAt },
     },
   });
 }
 
 export async function reviewMockRoundTrip(store: Store, session: Session, accountId: string) {
   return inspectSale(store, session, await store.read(accountId), undefined, true);
+}
+
+export function matchesBookedOrders(snapshot: Snapshot, orders: readonly BrokerOrder[], count: number) {
+  if (orders.length !== count) return false;
+  return snapshot.state.attempts.slice(0, count).every((attempt) => {
+    const recorded = attempt.fills?.observations.at(-1)?.observation;
+    if (recorded?.state !== 'filled' || attempt.fills?.appliedCount !== attempt.fills?.observations.length)
+      return false;
+    const order = orders.find((item) => item.reference === recorded.orderReference);
+    return (
+      !!order &&
+      contentHash(toOrderObservation(order, { scope: snapshot.context.scopeHash, observedAt: recorded.observedAt })) ===
+        contentHash(recorded)
+    );
+  });
 }
 
 export async function inspectSale(
@@ -56,10 +72,15 @@ export async function inspectSale(
     canResume: false as const,
   });
   const { state, context } = snapshot;
-  const attempt = state.attempts[0];
-  const sale = state.attempts[1];
+  const roundStart = state.previousRound ? 2 : 0;
+  const attempt = state.attempts[roundStart];
+  const sale = state.attempts[roundStart + 1];
   const sold = sale?.fills?.observations.at(-1)?.observation;
-  const opening = snapshot.journal.findLast(({ data }) => data.kind === 'open' && data.buyingPower)?.data;
+  const opening = (
+    state.previousRound
+      ? snapshot.journal.find(({ data }) => data.kind === 'open' && data.buyingPower)
+      : snapshot.journal.findLast(({ data }) => data.kind === 'open' && data.buyingPower)
+  )?.data;
   const evidence = opening?.kind === 'open' && opening.buyingPower;
   const fills = attempt?.fills;
   const observation = fills?.observations.at(-1)?.observation;
@@ -70,7 +91,7 @@ export async function inspectSale(
     context.source !== 'mock-buying-power-v1' ||
     (completed
       ? !state.paused ||
-        state.attempts.length !== 2 ||
+        state.attempts.length !== roundStart + 2 ||
         !sale ||
         state.sale?.intentId !== sale.intentId ||
         sale.result?.outcome !== 'acknowledged' ||
@@ -81,8 +102,8 @@ export async function inspectSale(
       : activeIntentId
         ? state.paused ||
           state.sale?.intentId !== activeIntentId ||
-          state.attempts.slice(1).some((item) => item.intentId !== activeIntentId || item.result !== null)
-        : !state.paused || state.sale !== undefined || state.attempts.length !== 1) ||
+          state.attempts.slice(roundStart + 1).some((item) => item.intentId !== activeIntentId || item.result !== null)
+        : !state.paused || state.sale !== undefined || state.attempts.length !== roundStart + 1) ||
     !evidence ||
     !reservation ||
     attempt?.result?.outcome !== 'acknowledged' ||
@@ -104,17 +125,12 @@ export async function inspectSale(
     const open = await broker.getOrders(account, { group: 'OPEN' });
     const closed = await broker.getOrders(account, { group: 'CLOSED', from, limit: 100 });
     const recent = closed.orders.filter((order) => Date.parse(order.orderedAt) >= Date.parse(evidence.observedAt));
-    const expected = completed && sold ? [observation, sold] : [observation];
-    if (open.orders.length || closed.hasNext || recent.length !== expected.length) return report('unverified');
-    for (const recorded of expected) {
-      const order = recent.find((item) => item.reference === recorded.orderReference);
-      if (
-        !order ||
-        contentHash(toOrderObservation(order, { scope: context.scopeHash, observedAt: recorded.observedAt })) !==
-          contentHash(recorded)
-      )
-        return report('unverified');
-    }
+    if (
+      open.orders.length ||
+      closed.hasNext ||
+      !matchesBookedOrders(snapshot, recent, roundStart + (completed ? 2 : 1))
+    )
+      return report('unverified');
     if (!completed) sellable = await broker.getSellableQuantity(account, observation.instrument);
     after = buildManualOpening(await broker.getHoldings(account));
   } catch {

@@ -93,6 +93,8 @@ export async function readMockOrderRecoveryStatus(store: Store, input: unknown) 
     basis,
     paused: snapshot.state.paused,
     reservationHeld:
+      snapshot.state.previousRound?.sale.intentId === attempt.intentId ||
+      snapshot.state.previousRound?.reservation.intentId === attempt.intentId ||
       snapshot.state.sale?.intentId === attempt.intentId ||
       (snapshot.state.resources?.reservation ?? snapshot.state.buyingPowerReservation)?.intentId === attempt.intentId,
     latestDetail: detail?.kind === 'recovery-detail' ? detail.evidence.outcome : null,

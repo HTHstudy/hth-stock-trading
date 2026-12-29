@@ -32,7 +32,15 @@ async function fixture(market: Market, scenario: string) {
   const amount = kr ? '350000' : '500';
   const feeBuffer = kr ? '1000' : '1';
   const accountId = randomUUID();
-  await store.initialize({ accountId, source: 'mock-buying-power-v1', brokerId: 'toss', scopeHash: 'a'.repeat(64) });
+  const day = '2026-03-25';
+  const repeat = scenario.startsWith('repeat-');
+  await store.initialize({
+    accountId,
+    source: 'mock-buying-power-v1',
+    brokerId: 'toss',
+    scopeHash: 'a'.repeat(64),
+    ...(repeat ? { repeat: { tradingDate: day, maxDailyLoss: scenario === 'repeat-loss' ? '200' : '1000' } } : {}),
+  });
   const policy = {
     accountId,
     instrument,
@@ -43,7 +51,6 @@ async function fixture(market: Market, scenario: string) {
     feeBuffer,
     maxQuoteAgeMs: 5000,
   };
-  const day = '2026-03-25';
   const base = Date.parse(kr ? '2026-03-25T09:00:00+09:00' : '2026-03-25T09:30:00-04:00');
   const today: MarketDay = {
     market,
@@ -54,7 +61,20 @@ async function fixture(market: Market, scenario: string) {
   function frame(index: number): StrategyDataInput {
     const asOf = iso(base + (index + 2) * 60_000);
     const candles = Array.from({ length: index }, (_, i) => {
-      const close = i === 20 && scenario !== 'hold' ? (kr ? '71000' : '101') : i === 21 ? (kr ? '68000' : '98') : price;
+      const close =
+        i === 20 && scenario !== 'hold'
+          ? kr
+            ? '71000'
+            : '101'
+          : i === 21 || i === 23
+            ? kr
+              ? '68000'
+              : '98'
+            : i === 22
+              ? kr
+                ? '72000'
+                : '102'
+              : price;
       return {
         instrument,
         currency,
@@ -95,6 +115,7 @@ async function fixture(market: Market, scenario: string) {
   const orders: { orderId: string; side: string; orderedAt: string }[] = [];
   let partial = false;
   let external = false;
+  let changed = false;
   function order(row: (typeof orders)[number]) {
     const isPartial = partial && row.side === 'BUY';
     return {
@@ -133,7 +154,11 @@ async function fixture(market: Market, scenario: string) {
         case '/oauth2/token':
           return Response.json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
         case '/api/v1/buying-power':
-          return json({ currency, cashBuyingPower: scenario === 'poor' ? '1' : kr ? '400000' : '501' });
+          return json({
+            currency,
+            cashBuyingPower:
+              scenario === 'poor' || (scenario === 'repeat-poor' && orders.length === 2) ? '1' : kr ? '400000' : '501',
+          });
         case '/api/v1/holdings':
           return json({
             items: [
@@ -142,7 +167,7 @@ async function fixture(market: Market, scenario: string) {
                 marketCountry: market,
                 currency,
                 name: 'mock',
-                quantity: orders.length === 1 ? (partial ? '4' : '7') : '2',
+                quantity: orders.length % 2 === 1 ? (partial ? '4' : '7') : '2',
                 lastPrice: price,
                 averagePurchasePrice: price,
               },
@@ -181,11 +206,13 @@ async function fixture(market: Market, scenario: string) {
             const attempt = (await store.read(accountId)).state.attempts.at(-1)!;
             const orderId = 'mock-' + posts.length;
             orders.push({ orderId, side: body.side, orderedAt: attempt.claimedAt });
-            if (scenario === 'lost') throw new Error('FIXTURE_LOST');
+            if (scenario === 'lost' || (scenario === 'repeat-lost' && posts.length === 2))
+              throw new Error('FIXTURE_LOST');
             return json({ orderId, clientOrderId: body.clientOrderId });
           }
           const open = target.searchParams.get('status') === 'OPEN';
           const rows = orders.map(order).filter((o) => open === (o.status === 'PARTIAL_FILLED'));
+          if (changed && !open && rows.length) rows[0]!.execution.commission = '3';
           if (external && !open) rows.push({ ...order(orders[0]!), orderId: 'manual' });
           return json({ orders: rows, hasNext: false, nextCursor: null });
         }
@@ -211,16 +238,22 @@ async function fixture(market: Market, scenario: string) {
     if (scenario === 'restart') return;
     partial = scenario === 'partial';
     external = scenario === 'external';
-    if (scenario === 'gap') {
-      const input = frame(21);
-      yield { ...input, candles: input.candles.filter((_, i) => i !== 3) };
-      return;
-    }
     yield frame(21);
-    if (scenario === 'restart') return;
     partial = false;
     yield frame(22);
     yield frame(22);
+    if (!repeat) return;
+    external = scenario === 'repeat-external';
+    changed = scenario === 'repeat-changed';
+    if (scenario === 'repeat-day') {
+      const next = frame(23);
+      yield { ...next, calendar: { ...next.calendar!, today: { ...today, tradingDate: '2026-03-26' } } };
+      return;
+    }
+    yield frame(23);
+    yield frame(23);
+    yield frame(24);
+    yield frame(24);
   }
   return { posts, accountId, run: () => runMockStrategyRoundTrip({ store, broker, policy, frames: frames() }) };
 }
@@ -279,6 +312,47 @@ it.skipIf(!enabled)(
     expect(await restart.run()).toBe('blocked');
     expect(restart.posts).toEqual(['BUY']);
     expect((await store.read(restart.accountId)).state.paused).toBe(true);
+  },
+  20000,
+);
+
+it.skipIf(!enabled).each(['KR', 'US'] as const)(
+  '두 차례 매수·매도와 이전 예약 및 손실 보존 %s',
+  async (market) => {
+    const f = await fixture(market, 'repeat-normal');
+    expect(await f.run()).toBe('completed');
+    const snapshot = await store.read(f.accountId);
+    expect(snapshot.state.paused).toBe(true);
+    expect(f.posts).toEqual(['BUY', 'SELL', 'BUY', 'SELL']);
+    expect(snapshot.state.previousRound?.realizedLoss).toBe(market === 'KR' ? '200' : '1');
+    expect(snapshot.state.previousRound?.reservation.intentId).toBe(snapshot.state.attempts[0]?.intentId);
+    expect(snapshot.state.buyingPowerReservation?.intentId).toBe(snapshot.state.attempts[2]?.intentId);
+    expect(new Set(snapshot.state.intents.map((item) => item.intent.signalId)).size).toBe(4);
+    expect(await f.run()).toBe('blocked');
+    expect(f.posts).toHaveLength(4);
+  },
+  30000,
+);
+
+it.skipIf(!enabled).each([
+  ['repeat-loss', 'loss-limit'],
+  ['repeat-day', 'blocked'],
+  ['repeat-external', 'blocked'],
+  ['repeat-changed', 'blocked'],
+  ['repeat-poor', 'insufficient'],
+  ['repeat-lost', 'blocked'],
+] as const)(
+  '두 번째 매수를 차단한다 %s',
+  async (scenario, expected) => {
+    const f = await fixture('KR', scenario);
+    expect(await f.run()).toBe(expected);
+    expect(f.posts).toEqual(['BUY', 'SELL']);
+    const snapshot = await store.read(f.accountId);
+    expect(snapshot.state.paused).toBe(true);
+    expect(snapshot.state.attempts).toHaveLength(2);
+    expect(snapshot.state.buyingPowerReservation?.intentId).toBe(snapshot.state.attempts[0]?.intentId);
+    expect(snapshot.state.previousRound).toBeUndefined();
+    if (scenario === 'repeat-lost') expect(snapshot.state.attempts[1]?.result?.outcome).toBe('unknown');
   },
   20000,
 );
