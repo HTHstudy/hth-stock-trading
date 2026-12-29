@@ -88,8 +88,10 @@ async function dispatchMockOnce(
       expected,
     );
   };
+  const before = await options.store.read(options.accountId);
+  if (!options.marketPreflight && before.context.source === 'mock-buying-power-v1')
+    throw new Error('ORDER_ATTEMPT_PREFLIGHT_INPUT_INVALID');
   if (options.marketPreflight) {
-    const before = await options.store.read(options.accountId);
     // The store validates replay identity. A replay needs neither market reads nor an order submission.
     if (!before.journal.some((event) => event.operationId === claim.operationId)) {
       const preflight = await checkPreflight({ version: claim.expectedVersion, stateHash: claim.expectedStateHash });

@@ -100,7 +100,8 @@ async function evaluatePreflight(
   const at = new Date(time).toISOString();
   const blockers: Blocker[] = marketBlockers?.(time) ?? [];
   if (expected && (version !== expected.version || stateHash !== expected.stateHash)) blockers.push('SNAPSHOT_CHANGED');
-  if (context.source !== 'mock-resource-v1') blockers.push('ACCOUNT_PROFILE_UNSUPPORTED');
+  if (context.source !== 'mock-resource-v1' && context.source !== 'mock-buying-power-v1')
+    blockers.push('ACCOUNT_PROFILE_UNSUPPORTED');
 
   if (state.paused) blockers.push('STOPPED');
   if (!state.ownerId || !state.leaseUntil || Date.parse(state.leaseUntil) <= time) blockers.push('LEASE_INACTIVE');
@@ -118,12 +119,12 @@ async function evaluatePreflight(
   else if (attempts.length) blockers.push('ATTEMPT_ALREADY_USED');
 
   try {
-    requireReconciledAttemptResources(state.resources, at);
+    if (context.source !== 'mock-buying-power-v1') requireReconciledAttemptResources(state.resources, at);
   } catch (error) {
     if (!(error instanceof Error) || error.message !== 'ORDER_ATTEMPT_RESOURCE_UNRECONCILED') throw error;
     blockers.push('ACCOUNT_UNRECONCILED');
   }
-  const reservation = state.resources?.reservation;
+  const reservation = state.resources?.reservation ?? state.buyingPowerReservation;
   if (!reservation || reservation.intentId !== intentId) blockers.push('RESERVATION_MISSING');
 
   const original = state.intents.find(({ intent }) => intent.intentId === intentId)?.intent;

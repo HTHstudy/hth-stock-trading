@@ -145,3 +145,35 @@ it('접수/미확인/미전송 결과가 있어도 새 key로 후속 전송을 �
     evolveOrderAttempt(state, { ...claim, intentId: id(9), intentHash: 'b'.repeat(64), attemptId: id(12) }, at),
   ).toThrow('ORDER_ATTEMPT_REVIEW_REQUIRED');
 });
+
+it('주문 가능 금액 전용 계좌는 매도와 부족한 예산, 오래된 재개 증빙을 거부한다', () => {
+  const context = { source: 'mock-buying-power-v1', brokerId: 'toss', accountId: id(9), scopeHash: hash } as const;
+  const reserve = { kind: 'resource-reserve', intentId: intent.intentId, cashBudget: '351000' } as const;
+  const prepare = (side: 'BUY' | 'SELL') =>
+    evolveOrderAttempt(
+      initialOrderAttemptState(),
+      { kind: 'intent', intent: { ...intent, request: { ...intent.request, side } } },
+      at,
+      hash,
+      context,
+    );
+  expect(() => evolveOrderAttempt(prepare('SELL'), reserve, at, null, context)).toThrow('RESOURCE_UNAVAILABLE');
+  expect(() => evolveOrderAttempt(prepare('BUY'), { ...reserve, cashBudget: '349999' }, at, null, context)).toThrow(
+    'RESOURCE_UNAVAILABLE',
+  );
+  const reserved = evolveOrderAttempt(prepare('BUY'), reserve, at, null, context);
+  const open = {
+    kind: 'open',
+    ownerId: id(5),
+    buyingPower: { observedAt: at, amount: '351000', holdingsHash: hash },
+  } as const;
+  expect(() => evolveOrderAttempt(reserved, open, '2026-11-18T01:00:30.001Z', null, context)).toThrow(
+    'RESOURCE_UNAVAILABLE',
+  );
+  const active = evolveOrderAttempt(reserved, open, at, null, context);
+  const attempted = evolveOrderAttempt(active, claim, at, null, context);
+  const paused = evolveOrderAttempt(attempted, { kind: 'pause' }, at, null, context);
+  expect(() => evolveOrderAttempt(paused, open, at, null, context)).toThrow('RESOURCE_UNAVAILABLE');
+  expect(paused.buyingPowerReservation?.cashRemaining).toBe('351000');
+  expect(paused.resources).toBeUndefined();
+});

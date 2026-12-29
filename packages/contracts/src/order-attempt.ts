@@ -26,7 +26,7 @@ export const durableOrderRequestSchema = z
       : fraction.length <= (whole === '0' ? 4 : 2);
   });
 export const orderAttemptContextSchema = z.strictObject({
-  source: z.enum(['mock-wire-v1', 'mock-resource-v1']),
+  source: z.enum(['mock-wire-v1', 'mock-resource-v1', 'mock-buying-power-v1']),
   accountId: uuid,
   brokerId: z.literal('toss'),
   scopeHash: orderAttemptHashSchema,
@@ -133,7 +133,17 @@ const recoveryReceipt = z.strictObject({
   capturedAt: instant,
 });
 export const orderAttemptEventDataSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('open'), ownerId: uuid }),
+  z.strictObject({
+    kind: z.literal('open'),
+    ownerId: uuid,
+    buyingPower: z
+      .strictObject({
+        observedAt: instant,
+        amount: cash,
+        holdingsHash: orderAttemptHashSchema,
+      })
+      .optional(),
+  }),
   z.strictObject({ kind: z.literal('pause') }),
   z.strictObject({ kind: z.literal('heartbeat'), ownerId: uuid, epoch: z.number().int().nonnegative() }),
   z.strictObject({ kind: z.literal('intent'), intent: durableOrderIntentSchema }),

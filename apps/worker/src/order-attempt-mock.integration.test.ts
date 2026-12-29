@@ -8,6 +8,7 @@ import { createTossOrderWriter } from '@hth/broker/toss';
 import { collectMockOrderRecoveryDetail, readMockOrderRecoveryStatus } from './order-attempt-recovery.js';
 import { inspectMockBrokerMarketPreflight, inspectMockOrderPreflight } from './order-attempt-preflight.js';
 import { dispatchOrderAttemptMockOnce, dispatchStopWatchedMockOrderOnce } from './order-attempt-mock.js';
+import { openMockBuyingPowerAccount } from './order-account-guard.js';
 import { marketTradingDate } from '@hth/trading';
 import type { OrderAttemptEventData, DurableOrderIntent } from '@hth/contracts';
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
@@ -32,7 +33,11 @@ const command = (snapshot: { version: number; stateHash: string }, data: OrderAt
 });
 const json = (value: unknown) =>
   new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } });
-async function fixture(withResources = false, recoveryPublicKey?: string, market: 'KR' | 'US' = 'KR') {
+async function fixture(
+  withResources: boolean | 'buying-power' = false,
+  recoveryPublicKey?: string,
+  market: 'KR' | 'US' = 'KR',
+) {
   const accountId = randomUUID(),
     ownerId = randomUUID(),
     attemptId = randomUUID();
@@ -54,14 +59,15 @@ async function fixture(withResources = false, recoveryPublicKey?: string, market
   };
   const scopeHash = 'a'.repeat(64);
   let snapshot = await store.initialize({
-    source: withResources ? 'mock-resource-v1' : 'mock-wire-v1',
+    source:
+      withResources === 'buying-power' ? 'mock-buying-power-v1' : withResources ? 'mock-resource-v1' : 'mock-wire-v1',
     brokerId: 'toss',
     accountId,
     scopeHash,
     ...(recoveryPublicKey ? { recoveryPublicKey } : {}),
   });
   const cash = { KRW: '400000', USD: market === 'US' ? '800' : '0' };
-  if (withResources) {
+  if (withResources === true) {
     const opening = await store.record(
       accountId,
       command(snapshot, { kind: 'resource-opening', opening: { cash, manual: [], managed: [] } }),
@@ -88,7 +94,43 @@ async function fixture(withResources = false, recoveryPublicKey?: string, market
         }),
       )
     ).snapshot;
-  const opened = await store.record(accountId, command(await store.read(accountId), { kind: 'open', ownerId }));
+  const review = (amount: string) =>
+    createTossOrderMockSession({
+      clientId: 'fake',
+      clientSecret: 'fake',
+      fetch: async (url) => {
+        switch (new URL(url).pathname) {
+          case '/oauth2/token':
+            return json({ access_token: 'fake-token', token_type: 'Bearer', expires_in: 3600 });
+          case '/api/v1/holdings':
+            return json({
+              result: {
+                items: [
+                  {
+                    symbol: '005930',
+                    name: 'mock',
+                    marketCountry: 'KR',
+                    currency: 'KRW',
+                    quantity: '2',
+                    lastPrice: '70000',
+                    averagePurchasePrice: '70000',
+                  },
+                ],
+              },
+            });
+          case '/api/v1/orders':
+            return json({ result: { orders: [], hasNext: false, nextCursor: null } });
+          case '/api/v1/buying-power':
+            return json({ result: { currency: 'KRW', cashBuyingPower: amount } });
+          default:
+            throw new Error('FIXTURE_ROUTE');
+        }
+      },
+    });
+  const opened =
+    withResources === 'buying-power'
+      ? await openMockBuyingPowerAccount(store, review('351000'), accountId, ownerId)
+      : await store.record(accountId, command(await store.read(accountId), { kind: 'open', ownerId }));
   const claim = command(opened.snapshot, {
     kind: 'attempt',
     intentId: intent.intentId,
@@ -113,7 +155,7 @@ async function fixture(withResources = false, recoveryPublicKey?: string, market
   const makeSession = () =>
     createTossOrderMockSession({ clientId: 'fake-client', clientSecret: 'fake-secret', fetch: fetcher });
   const options = { store, session: makeSession(), accountId, claim, resultOperationId: randomUUID() };
-  return { options, respond, fetcher, makeSession, accountId, intent, attemptId };
+  return { options, respond, fetcher, makeSession, accountId, intent, attemptId, review };
 }
 it.skipIf(!enabled)('의도/시도 커밋 뒤 가짜 전송하고 접수만 보존한다', async () => {
   const f = await fixture(),
@@ -227,7 +269,7 @@ it.skipIf(!enabled)('시도 커밋 뒤 확인한 자원 불일치는 가짜 인�
   const read = vi.fn<typeof store.read>(async (id) => {
     const snapshot = await store.read(id);
     const event = snapshot.journal.at(-1)!;
-    expect(event.data.kind).toBe('attempt');
+    if (event.data.kind !== 'attempt') return snapshot;
     const changed = await other.record(
       id,
       command(snapshot, {
@@ -675,6 +717,9 @@ it
     'db-gap',
     'in-flight',
     'watched-ready',
+    'buying-power-ready',
+    'buying-power-changed',
+    'buying-power-resume',
     'manual-open',
     'manual-filled',
     'cash-reduced',
@@ -685,7 +730,27 @@ it
     'watch-disconnect',
     'watch-probe-fault',
   ] as const)('가짜 POST 직전 재검증 %s는 최신 시세·세션·계좌 상태만 사용한다', async (scenario) => {
-  const f = await fixture(true);
+  const buyingPower = scenario.startsWith('buying-power-');
+  const f = await fixture(buyingPower ? 'buying-power' : true);
+  if (scenario === 'buying-power-resume') {
+    const paused = await store.record(f.accountId, command(await store.read(f.accountId), { kind: 'pause' }));
+    await expect(
+      store.record(f.accountId, command(paused.snapshot, { kind: 'open', ownerId: randomUUID() })),
+    ).rejects.toThrow('RESOURCE_UNAVAILABLE');
+    await expect(openMockBuyingPowerAccount(store, f.review('350999'), f.accountId, randomUUID())).rejects.toThrow(
+      'OPEN_BLOCKED',
+    );
+    expect((await other.read(f.accountId)).state.paused).toBe(true);
+    const resumed = await openMockBuyingPowerAccount(store, f.review('351000'), f.accountId, randomUUID());
+    expect(resumed.snapshot.state.paused).toBe(false);
+    expect(resumed.snapshot.state.buyingPowerReservation).toEqual(paused.snapshot.state.buyingPowerReservation);
+    expect(resumed.snapshot.state.resources).toBeUndefined();
+    return;
+  }
+  if (buyingPower) {
+    await expect(dispatchOrderAttemptMockOnce(f.options)).rejects.toThrow('PREFLIGHT_INPUT_INVALID');
+    expect(f.fetcher).not.toHaveBeenCalled();
+  }
   const before = await store.read(f.accountId);
   const start = Date.parse(before.journal.at(-1)!.at);
   const date = marketTradingDate(start, 'KR');
@@ -759,6 +824,22 @@ it
             : stockFixture.koreanMarketDetail;
         return json({ result: [{ ...stockFixture, koreanMarketDetail: detail }] });
       }
+      case '/api/v1/holdings':
+        return json({
+          result: {
+            items: [
+              {
+                symbol: '005930',
+                name: 'mock',
+                marketCountry: 'KR',
+                currency: 'KRW',
+                quantity: scenario === 'buying-power-changed' && instrumentReads === 1 ? '3' : '2',
+                lastPrice: '70000',
+                averagePurchasePrice: '70000',
+              },
+            ],
+          },
+        });
       case '/api/v1/buying-power':
         return json({
           result: {
@@ -875,7 +956,18 @@ it
         })
       : dispatchOrderAttemptMockOnce(options);
   const result = await run();
+  if (buyingPower) {
+    expect(result.snapshot.state.resources).toBeUndefined();
+    expect(await readMockOrderRecoveryStatus(other, { accountId: f.accountId, attemptId: f.attemptId })).toMatchObject({
+      reservationHeld: true,
+    });
+    expect(result.snapshot.state.buyingPowerReservation).toEqual({
+      intentId: f.intent.intentId,
+      cashRemaining: '351000',
+    });
+  }
   const accountBlockers: Partial<Record<string, string>> = {
+    'buying-power-changed': 'ACCOUNT_ACTIVITY_UNVERIFIED',
     'manual-open': 'EXTERNAL_ORDER',
     'manual-before-claim': 'EXTERNAL_ORDER',
     'manual-filled': 'EXTERNAL_ORDER',
@@ -906,7 +998,13 @@ it
   expect(quoteReads).toBe(2);
   expect(instrumentReads).toBe(2);
   expect(result.snapshot.state.resources?.reservation).toEqual(before.state.resources?.reservation);
-  if (scenario === 'ready' || scenario === 'watched-ready' || scenario === 'db-gap' || scenario === 'in-flight') {
+  if (
+    scenario === 'buying-power-ready' ||
+    scenario === 'ready' ||
+    scenario === 'watched-ready' ||
+    scenario === 'db-gap' ||
+    scenario === 'in-flight'
+  ) {
     expect(post).toHaveBeenCalledTimes(1);
     expect(result.snapshot.state.attempts[0]?.result?.outcome).toBe(
       scenario === 'in-flight' ? 'unknown' : 'acknowledged',
@@ -922,6 +1020,8 @@ it
       'nxt-halted': 'INSTRUMENT_RESTRICTED',
       'symbol-unverified': 'INSTRUMENT_UNVERIFIED',
       'local-stop': undefined,
+      'buying-power-changed': undefined,
+      'buying-power-ready': undefined,
       'manual-before-claim': undefined,
       'manual-open': undefined,
       'manual-filled': undefined,

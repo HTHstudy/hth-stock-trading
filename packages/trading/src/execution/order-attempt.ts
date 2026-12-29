@@ -1,3 +1,4 @@
+import { Decimal } from 'decimal.js';
 import type {
   DurableOrderIntent,
   DurableOrderResult,
@@ -17,6 +18,7 @@ import {
 import type { AttemptResources } from './order-attempt-resources.js';
 export interface OrderAttemptState {
   resources?: AttemptResources;
+  buyingPowerReservation?: { intentId: string; cashRemaining: string };
   paused: boolean;
   epoch: number;
   ownerId: string | null;
@@ -60,6 +62,23 @@ export function evolveOrderAttempt(
   switch (data.kind) {
     case 'open':
       if (active()) refuse('LEASE_BUSY');
+      if (context?.source === 'mock-buying-power-v1') {
+        const reservation = state.buyingPowerReservation;
+        const evidence = data.buyingPower;
+        const observed = Date.parse(evidence?.observedAt ?? '');
+        const intent = state.intents.find((item) => item.intent.intentId === reservation?.intentId)?.intent;
+        if (
+          !state.paused ||
+          state.attempts.length ||
+          !reservation ||
+          !evidence ||
+          !intent ||
+          Date.parse(intent.expiresAt) <= now ||
+          !(observed <= now && now - observed <= 30_000) ||
+          new Decimal(evidence.amount).lt(reservation.cashRemaining)
+        )
+          refuse('RESOURCE_UNAVAILABLE');
+      } else if (data.buyingPower) refuse('RESOURCE_INVALID');
       state.epoch++;
       state.paused = false;
       state.ownerId = data.ownerId;
@@ -106,6 +125,8 @@ export function evolveOrderAttempt(
           return refuse('RESOURCE_UNAVAILABLE');
         requireReconciled(state.resources, at);
       }
+      if (context?.source === 'mock-buying-power-v1' && state.buyingPowerReservation?.intentId !== data.intentId)
+        refuse('RESOURCE_UNAVAILABLE');
       // No unresolved/accepted predecessor is bypassed by inventing another client key.
       if (state.attempts.length) refuse('REVIEW_REQUIRED');
       state.attempts.push({
@@ -193,6 +214,21 @@ export function evolveOrderAttempt(
       break;
     case 'resource-reserve': {
       const original = state.intents.find(({ intent }) => intent.intentId === data.intentId);
+      if (context?.source === 'mock-buying-power-v1') {
+        if (
+          !state.paused ||
+          state.buyingPowerReservation ||
+          state.attempts.length ||
+          !original ||
+          original.intent.request.side !== 'BUY' ||
+          !data.cashBudget ||
+          Date.parse(original.intent.expiresAt) <= now ||
+          new Decimal(original.intent.request.quantity).times(original.intent.request.limitPrice).gt(data.cashBudget)
+        )
+          return refuse('RESOURCE_UNAVAILABLE');
+        state.buyingPowerReservation = { intentId: data.intentId, cashRemaining: data.cashBudget };
+        break;
+      }
       if (context?.source !== 'mock-resource-v1' || !state.resources || !original || state.attempts.length)
         return refuse('RESOURCE_UNAVAILABLE');
       reserveAttemptResources(state.resources, original.intent, data.cashBudget, at);
