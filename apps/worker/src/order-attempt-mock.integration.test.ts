@@ -1047,10 +1047,15 @@ it
       now = Date.now();
       regular.endTime = iso(Math.min(now + 10_000, midnight + 86_400_000));
     });
-  const clients = await otherDb.db.$client.query(
-    "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'hth-order-stop-watch'",
-  );
-  expect(clients.rows).toEqual([]);
+  // The client socket can close before PostgreSQL removes the backend from pg_stat_activity.
+  await expect
+    .poll(async () => {
+      const clients = await otherDb.db.$client.query(
+        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'hth-order-stop-watch'",
+      );
+      return clients.rows;
+    })
+    .toEqual([]);
 });
 
 async function checkBuyForSale(

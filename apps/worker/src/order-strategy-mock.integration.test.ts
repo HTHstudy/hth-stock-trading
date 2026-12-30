@@ -4,7 +4,7 @@ import { createDatabase } from '@hth/database';
 import { createOrderAttemptTestStore, migrateTestDatabase, testDatabaseUrl } from '@hth/database/testing';
 import { marketTradingDate } from '@hth/trading';
 import type { StrategyDataInput } from '@hth/trading';
-import type { Market, MarketDay } from '@hth/contracts';
+import type { Currency, Market, MarketDay } from '@hth/contracts';
 import { runMockStrategyRoundTrip } from './order-strategy-mock.js';
 
 const enabled = Boolean(process.env.TEST_DATABASE_URL);
@@ -26,7 +26,7 @@ const json = (result: unknown) =>
 async function fixture(market: Market, scenario: string) {
   const kr = market === 'KR';
   const symbol = kr ? '005930' : 'AAPL';
-  const currency = kr ? 'KRW' : 'USD';
+  const currency: Currency = kr ? 'KRW' : 'USD';
   const instrument = { market, symbol };
   const price = kr ? '70000' : '100';
   const amount = kr ? '350000' : '500';
